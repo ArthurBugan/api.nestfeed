@@ -1,8 +1,40 @@
 use chrono::{DateTime, Utc};
 use oauth2::{
-    basic::BasicClient, AuthUrl, ClientId, ClientSecret, RedirectUrl, Scope, TokenResponse,
-    TokenUrl,
+    basic::BasicClient as BasicClientBuilder, AuthUrl, ClientId, ClientSecret, EndpointNotSet,
+    EndpointSet, RedirectUrl, Scope, TokenUrl,
 };
+use std::sync::OnceLock;
+
+/// An OAuth client with its authorization and token endpoints configured.
+pub type BasicClient =
+    oauth2::basic::BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+
+/// HTTP client for OAuth token requests. Redirects are disabled, as the
+/// oauth2 crate requires, so a token endpoint can't bounce the request
+/// (and the client secret) somewhere else.
+pub fn oauth_http_client() -> &'static oauth2::reqwest::Client {
+    static CLIENT: OnceLock<oauth2::reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        oauth2::reqwest::ClientBuilder::new()
+            .redirect(oauth2::reqwest::redirect::Policy::none())
+            .build()
+            .expect("build OAuth HTTP client")
+    })
+}
+
+fn build_client(
+    client_id: String,
+    client_secret: String,
+    auth_url: &str,
+    token_url: &str,
+    redirect_url: String,
+) -> BasicClient {
+    BasicClientBuilder::new(ClientId::new(client_id))
+        .set_client_secret(ClientSecret::new(client_secret))
+        .set_auth_uri(AuthUrl::new(auth_url.to_string()).expect("Invalid authorization endpoint URL"))
+        .set_token_uri(TokenUrl::new(token_url.to_string()).expect("Invalid token endpoint URL"))
+        .set_redirect_uri(RedirectUrl::new(redirect_url).expect("Invalid redirect URL"))
+}
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -131,17 +163,13 @@ pub fn build_google_oauth_client(client_id: String, client_secret: String) -> Ba
 
     tracing::debug!("Using Google redirect URL: {}", redirect_url);
 
-    BasicClient::new(
-        ClientId::new(client_id),
-        Some(ClientSecret::new(client_secret)),
-        AuthUrl::new("https://accounts.google.com/o/oauth2/v2/auth".to_string())
-            .expect("Invalid Google authorization endpoint URL"),
-        Some(
-            TokenUrl::new("https://www.googleapis.com/oauth2/v3/token".to_string())
-                .expect("Invalid Google token endpoint URL"),
-        ),
+    build_client(
+        client_id,
+        client_secret,
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        "https://www.googleapis.com/oauth2/v3/token",
+        redirect_url,
     )
-    .set_redirect_uri(RedirectUrl::new(redirect_url).unwrap())
 }
 
 #[tracing::instrument(name = "Build Discord OAuth client", skip(client_id, client_secret))]
@@ -153,17 +181,13 @@ pub fn build_discord_oauth_client(client_id: String, client_secret: String) -> B
 
     tracing::debug!("Using Discord redirect URL: {}", redirect_url);
 
-    BasicClient::new(
-        ClientId::new(client_id),
-        Some(ClientSecret::new(client_secret)),
-        AuthUrl::new("https://discord.com/api/oauth2/authorize".to_string())
-            .expect("Invalid Discord authorization endpoint URL"),
-        Some(
-            TokenUrl::new("https://discord.com/api/oauth2/token".to_string())
-                .expect("Invalid Discord token endpoint URL"),
-        ),
+    build_client(
+        client_id,
+        client_secret,
+        "https://discord.com/api/oauth2/authorize",
+        "https://discord.com/api/oauth2/token",
+        redirect_url,
     )
-    .set_redirect_uri(RedirectUrl::new(redirect_url).unwrap())
 }
 
 #[derive(Debug, Serialize)]
@@ -232,17 +256,13 @@ pub fn build_apple_oauth_client(
 
     tracing::debug!("Using Apple redirect URL: {}", redirect_url);
 
-    BasicClient::new(
-        ClientId::new(client_id),
-        Some(ClientSecret::new(client_secret)),
-        AuthUrl::new("https://appleid.apple.com/auth/authorize".to_string())
-            .expect("Invalid Apple authorization endpoint URL"),
-        Some(
-            TokenUrl::new("https://appleid.apple.com/auth/token".to_string())
-                .expect("Invalid Apple token endpoint URL"),
-        ),
+    build_client(
+        client_id,
+        client_secret,
+        "https://appleid.apple.com/auth/authorize",
+        "https://appleid.apple.com/auth/token",
+        redirect_url,
     )
-    .set_redirect_uri(RedirectUrl::new(redirect_url).unwrap())
 }
 
 #[tracing::instrument(name = "Generate OAuth authorization URL")]
@@ -464,4 +484,47 @@ async fn get_or_create_user(
 
     tracing::info!("Created new user: {} for email: {}", user_id, email);
     Ok(user_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(url: &str) -> std::collections::HashMap<String, String> {
+        url::Url::parse(url).unwrap().query_pairs().into_owned().collect()
+    }
+
+    #[test]
+    fn google_auth_url_requests_offline_access() {
+        let client = build_google_oauth_client("gid".into(), "gsecret".into());
+        let url = generate_auth_url(&client, &OAuthProvider::Google, Some("web".into()));
+        assert!(url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"), "{url}");
+        let q = query(&url);
+        assert_eq!(q["client_id"], "gid");
+        assert_eq!(q["response_type"], "code");
+        assert_eq!(q["access_type"], "offline");
+        assert_eq!(q["prompt"], "consent");
+        assert!(q["scope"].contains("youtube.readonly"));
+        assert!(q["state"].ends_with("-web"));
+        assert!(q.contains_key("redirect_uri"));
+        assert!(!url.contains("gsecret"), "client secret must never be in the auth URL");
+    }
+
+    #[test]
+    fn discord_auth_url_uses_discord_endpoint() {
+        let client = build_discord_oauth_client("did".into(), "dsecret".into());
+        let url = generate_auth_url(&client, &OAuthProvider::Discord, None);
+        assert!(url.starts_with("https://discord.com/api/oauth2/authorize?"), "{url}");
+        let q = query(&url);
+        assert_eq!(q["client_id"], "did");
+        assert_eq!(q["scope"], "identify email");
+    }
+
+    #[test]
+    fn csrf_state_is_random() {
+        let client = build_discord_oauth_client("did".into(), "s".into());
+        let a = query(&generate_auth_url(&client, &OAuthProvider::Discord, None))["state"].clone();
+        let b = query(&generate_auth_url(&client, &OAuthProvider::Discord, None))["state"].clone();
+        assert_ne!(a, b);
+    }
 }

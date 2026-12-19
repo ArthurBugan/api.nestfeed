@@ -6,10 +6,8 @@ use axum::{
 use axum::http::HeaderMap;
 use chrono::{Duration, Utc};
 
-use oauth2::{
-    basic::BasicClient, reqwest::async_http_client, AuthorizationCode, RefreshToken,
-    RequestTokenError, TokenResponse,
-};
+use crate::api::v1::oauth::{oauth_http_client, BasicClient};
+use oauth2::{AuthorizationCode, RefreshToken, RequestTokenError, TokenResponse};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
@@ -75,7 +73,7 @@ pub async fn google_callback(
     let token = oauth_clients
         .google
         .exchange_code(AuthorizationCode::new(query.code))
-        .request_async(async_http_client)
+        .request_async(oauth_http_client())
         .await
         .map_err(|e| {
             tracing::error!("Failed to exchange authorization code: {:?}", e);
@@ -264,7 +262,7 @@ pub async fn renew_token(
     tracing::debug!("Exchanging refresh token for new access token");
     let token = oauth_client
         .exchange_refresh_token(&refresh_token)
-        .request_async(async_http_client)
+        .request_async(oauth_http_client())
         .await
         .map_err(|err| {
             tracing::error!("Failed to exchange refresh token: {:?}", err);

@@ -4,7 +4,8 @@ use axum::{
     Json,
 };
 use axum::http::HeaderMap;
-use oauth2::{reqwest::async_http_client, AuthorizationCode, TokenResponse};
+use crate::api::v1::oauth::oauth_http_client;
+use oauth2::{AuthorizationCode, TokenResponse};
 use serde::{Deserialize, Serialize};
 use tower_cookies::Cookies;
 
@@ -66,7 +67,7 @@ pub async fn discord_callback(
     let token = oauth_clients
         .discord
         .exchange_code(AuthorizationCode::new(query.code))
-        .request_async(async_http_client)
+        .request_async(oauth_http_client())
         .await
         .map_err(|e| {
             tracing::error!("Failed to exchange Discord authorization code: {:?}", e);

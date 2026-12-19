@@ -5,7 +5,6 @@ use axum::{
     Json,
 };
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-use oauth2::AuthorizationCode;
 use serde::{Deserialize, Serialize};
 use tower_cookies::Cookies;
 
