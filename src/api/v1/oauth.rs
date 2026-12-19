@@ -397,7 +397,10 @@ pub async fn update_user_session(
     // First, get or create the user
     let user_id = get_or_create_user(db, email, provider).await?;
 
-    let offset_dt = chrono::Utc::now();
+    // Store the provider's real expiry (calculate_token_expiry returns a
+    // naive UTC time). Storing "now" here made every session look expired,
+    // so each Google request went through a refresh it did not need.
+    let offset_dt = expires_at.and_utc();
 
     let _ = sqlx::query!(
         r#"

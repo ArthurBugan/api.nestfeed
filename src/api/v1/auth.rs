@@ -4,7 +4,7 @@ use axum::{
     Json,
 };
 use axum::http::HeaderMap;
-use chrono::{Duration, Local};
+use chrono::{Duration, Utc};
 
 use oauth2::{
     basic::BasicClient, reqwest::async_http_client, AuthorizationCode, RefreshToken,
@@ -233,7 +233,8 @@ pub async fn calculate_token_expiry(
     match expires_in {
         Some(secs) => {
             let duration = Duration::seconds(secs.as_secs().try_into().unwrap_or(0));
-            let expiry = Local::now().naive_local() + duration;
+            // Naive UTC: update_user_session stores it with `.and_utc()`.
+            let expiry = Utc::now().naive_utc() + duration;
             tracing::debug!(
                 "Token will expire at: {:?} (in {} seconds)",
                 expiry,
@@ -242,7 +243,7 @@ pub async fn calculate_token_expiry(
             expiry
         }
         None => {
-            let expiry = Local::now().naive_local();
+            let expiry = Utc::now().naive_utc();
             tracing::warn!("No expiry time provided, using current time: {:?}", expiry);
             expiry
         }
@@ -275,12 +276,18 @@ pub async fn renew_token(
     let max_age = calculate_token_expiry(token.expires_in()).await;
 
     tracing::debug!("Updating session with new token");
+    // Google may rotate the refresh token; keep the new one when it does.
+    let refresh_secret = token
+        .refresh_token()
+        .map(|t| t.secret().clone())
+        .unwrap_or_else(|| refresh_token.secret().clone());
+
     update_user_session(
         &db,
         &email,
         token.access_token().secret(),
         max_age,
-        refresh_token.secret(),
+        &refresh_secret,
         &OAuthProvider::Google,
         &email,
     )
@@ -294,7 +301,10 @@ pub async fn renew_token(
 async fn fetch_refresh_token(db: &sqlx::PgPool, email: &str) -> Result<RefreshToken, AppError> {
     tracing::debug!("Fetching refresh token from database for user: {}", email);
 
-    let refresh_token: String = sqlx::query("SELECT refresh_token FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1)")
+    // Scoped to Google: users who also signed in with Discord or Apple have
+    // more than one session row, and an unscoped fetch_one could return the
+    // wrong provider's (or an empty) refresh token.
+    let refresh_token: String = sqlx::query("SELECT refresh_token FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'google'")
       .bind(email)
       .fetch_one(db)
       .await
@@ -303,6 +313,13 @@ async fn fetch_refresh_token(db: &sqlx::PgPool, email: &str) -> Result<RefreshTo
           AppError::Database(anyhow::Error::new(e).context("SQLx operation failed"))
       })?
       .get("refresh_token");
+
+    if refresh_token.trim().is_empty() {
+        tracing::error!("Stored Google refresh token is empty for user: {}", email);
+        return Err(AppError::Authentication(anyhow::anyhow!(
+            "No Google refresh token stored. Please reconnect your Google account."
+        )));
+    }
 
     tracing::debug!("Successfully retrieved refresh token for user: {}", email);
     Ok(RefreshToken::new(refresh_token))
@@ -456,5 +473,29 @@ pub async fn me(
             tracing::error!("Failed to extract email from token: {:?}", e);
             Err(AppError::Validation(String::from("Invalid auth token")))
         }
+    }
+}
+
+#[cfg(test)]
+mod token_expiry_tests {
+    use super::calculate_token_expiry;
+    use chrono::Utc;
+
+    // Regression: sessions were stored with expires_at = now, so every Google
+    // request tried a refresh. The expiry must be `expires_in` ahead, in UTC.
+    #[tokio::test]
+    async fn expiry_is_expires_in_ahead_in_utc() {
+        let expiry = calculate_token_expiry(Some(std::time::Duration::from_secs(3600)))
+            .await
+            .and_utc();
+        let ahead = (expiry - Utc::now()).num_seconds();
+        assert!((3590..=3600).contains(&ahead), "expiry {ahead}s ahead, expected ~3600");
+        assert!(expiry > Utc::now(), "a fresh token must not look expired");
+    }
+
+    #[tokio::test]
+    async fn missing_expires_in_means_now() {
+        let expiry = calculate_token_expiry(None).await.and_utc();
+        assert!((expiry - Utc::now()).num_seconds().abs() <= 5);
     }
 }
