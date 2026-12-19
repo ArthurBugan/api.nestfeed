@@ -52,7 +52,8 @@ impl TestDb {
         let mut conn = PgConnection::connect(admin.as_str())
             .await
             .expect("connect to test Postgres");
-        sqlx::query(&format!(r#"CREATE DATABASE "{name}""#))
+        // `name` is built from a UUID above, never from input.
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{name}""#)))
             .execute(&mut conn)
             .await
             .expect("create test database");
@@ -155,6 +156,45 @@ pub mod fixtures {
         .await
         .expect("insert subscription");
     }
+}
+
+impl TestDb {
+    /// App state backed by this database. Redis, e-mail and OAuth point at
+    /// dummy local values: the pool only connects when used.
+    pub fn inner_state(&self) -> crate::InnerState {
+        use crate::api::v1::oauth::{build_discord_oauth_client, build_google_oauth_client, OAuthClients};
+        let redis_pool = deadpool_redis::Config::from_url("redis://127.0.0.1:1/0")
+            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+            .expect("redis pool");
+        let google = build_google_oauth_client("test".into(), "test".into());
+        crate::InnerState {
+            db: self.pool.clone(),
+            sea_db: self.sea.clone(),
+            email_client: crate::email::EmailClient::new("http://127.0.0.1:1".into(), "test".into()),
+            oauth_clients: OAuthClients {
+                apple: google.clone(),
+                google,
+                discord: build_discord_oauth_client("test".into(), "test".into()),
+            },
+            redis_cache: crate::api::common::cache::RedisCache { pool: redis_pool },
+            http_client: reqwest::Client::new(),
+        }
+    }
+}
+
+/// Cookies carrying a valid `auth-token` for `user_id`/`email`, signed with
+/// the test `PAS_TKN`.
+pub fn auth_cookies(email: &str, user_id: &str) -> tower_cookies::Cookies {
+    static KEY: std::sync::Once = std::sync::Once::new();
+    KEY.call_once(|| {
+        if std::env::var("PAS_TKN").is_err() {
+            std::env::set_var("PAS_TKN", "test-signing-key");
+        }
+    });
+    let token = crate::api::v1::login::generate_token(email, user_id).expect("token");
+    let cookies = tower_cookies::Cookies::default();
+    cookies.add(tower_cookies::Cookie::new("auth-token", token));
+    cookies
 }
 
 /// Skip the current test when no throwaway database is configured.

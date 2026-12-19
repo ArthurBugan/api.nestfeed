@@ -776,24 +776,15 @@ pub async fn delete_group(
     let all_group_ids_to_delete = child_group_ids
         .iter()
         .chain(std::iter::once(&group_id))
-        .collect::<Vec<_>>();
+        .cloned()
+        .collect::<Vec<String>>();
 
     if !all_group_ids_to_delete.is_empty() {
-        let group_ids_placeholder = (2..=all_group_ids_to_delete.len() + 1)
-            .map(|i| format!("${}", i))
-            .collect::<Vec<_>>()
-            .join(",");
-
-        let delete_channels_query = format!(
-            r#"DELETE FROM channels WHERE user_id = $1 AND group_id IN ({})"#,
-            group_ids_placeholder
-        );
-
-        let mut delete_channels = sqlx::query(&delete_channels_query).bind(&user_id);
-
-        for id_to_delete in &all_group_ids_to_delete {
-            delete_channels = delete_channels.bind(id_to_delete);
-        }
+        let delete_channels = sqlx::query(
+            "DELETE FROM channels WHERE user_id = $1 AND group_id = ANY($2)",
+        )
+        .bind(&user_id)
+        .bind(&all_group_ids_to_delete);
 
         match tokio::time::timeout(delete_timeout, delete_channels.execute(&mut *tx)).await {
             Ok(Ok(result)) => {
@@ -821,22 +812,8 @@ pub async fn delete_group(
 
     // Delete share links for all groups (to avoid foreign key constraints)
     if !all_group_ids_to_delete.is_empty() {
-        let share_links_ids_placeholder = (1..=all_group_ids_to_delete.len())
-            .map(|i| format!("${}", i))
-            .collect::<Vec<_>>()
-            .join(",");
-
-        let delete_share_links_query = format!(
-            r#"DELETE FROM share_links WHERE group_id IN ({})"#,
-            share_links_ids_placeholder
-        );
-
-        let mut delete_share_links = sqlx::query(&delete_share_links_query);
-
-        // Bind all group IDs
-        for group_id in &all_group_ids_to_delete {
-            delete_share_links = delete_share_links.bind(group_id);
-        }
+        let delete_share_links = sqlx::query("DELETE FROM share_links WHERE group_id = ANY($1)")
+            .bind(&all_group_ids_to_delete);
 
         tracing::debug!("Deleting share links for groups: {:?}", all_group_ids_to_delete);
 
@@ -866,22 +843,9 @@ pub async fn delete_group(
 
     // Delete all child groups first (to avoid foreign key constraints)
     if !child_group_ids.is_empty() {
-        let child_ids_placeholder = (2..=child_group_ids.len() + 1)
-            .map(|i| format!("${}", i))
-            .collect::<Vec<_>>()
-            .join(",");
-
-        let delete_children_query = format!(
-            r#"DELETE FROM groups WHERE user_id = $1 AND id IN ({})"#,
-            child_ids_placeholder
-        );
-
-        let mut delete_children = sqlx::query(&delete_children_query).bind(&user_id);
-
-        // Bind all child IDs
-        for child_id in &child_group_ids {
-            delete_children = delete_children.bind(child_id);
-        }
+        let delete_children = sqlx::query("DELETE FROM groups WHERE user_id = $1 AND id = ANY($2)")
+            .bind(&user_id)
+            .bind(&child_group_ids);
 
         match tokio::time::timeout(delete_timeout, delete_children.execute(&mut *tx)).await {
             Ok(Ok(result)) => {
@@ -914,7 +878,7 @@ pub async fn delete_group(
 
     match tokio::time::timeout(
         delete_timeout,
-        sqlx::query(&delete_main_query)
+        sqlx::query(delete_main_query)
             .bind(&group_id)
             .bind(&user_id)
             .execute(&mut *tx),
@@ -1301,4 +1265,82 @@ pub async fn update_group(
         message: "Group updated successfully".to_string(),
         data: updated_group,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{auth_cookies, fixtures};
+
+    async fn count(pool: &sqlx::PgPool, sql: &'static str, id: &str) -> i64 {
+        sqlx::query_scalar(sql).bind(id).fetch_one(pool).await.unwrap()
+    }
+
+    async fn subgroup(pool: &sqlx::PgPool, owner: &str, parent: &str) -> String {
+        let id = fixtures::group(pool, owner).await;
+        sqlx::query("UPDATE groups SET parent_id = $1 WHERE id = $2")
+            .bind(parent)
+            .bind(&id)
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn delete_group_cascades_to_children_channels_and_share_links() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let owner = fixtures::user(p, None).await;
+        let email = fixtures::email_of(p, &owner).await;
+        let root = fixtures::group(p, &owner).await;
+        let child = subgroup(p, &owner, &root).await;
+        let grandchild = subgroup(p, &owner, &child).await;
+        let unrelated = fixtures::group(p, &owner).await;
+        for g in [&root, &child, &grandchild, &unrelated] {
+            fixtures::channel(p, &owner, g).await;
+        }
+        sqlx::query("INSERT INTO share_links (id, group_id, link_code, link_type) VALUES ($1, $2, $3, 'view')")
+            .bind(fixtures::new_id())
+            .bind(&child)
+            .bind(fixtures::new_id())
+            .execute(p)
+            .await
+            .unwrap();
+
+        delete_group(auth_cookies(&email, &owner), State(db.inner_state()), Path(root.clone()))
+            .await
+            .expect("delete succeeds");
+
+        for g in [&root, &child, &grandchild] {
+            assert_eq!(count(p, "SELECT COUNT(*) FROM groups WHERE id = $1", g).await, 0);
+            assert_eq!(count(p, "SELECT COUNT(*) FROM channels WHERE group_id = $1", g).await, 0);
+            assert_eq!(count(p, "SELECT COUNT(*) FROM share_links WHERE group_id = $1", g).await, 0);
+        }
+        assert_eq!(count(p, "SELECT COUNT(*) FROM groups WHERE id = $1", &unrelated).await, 1);
+        assert_eq!(count(p, "SELECT COUNT(*) FROM channels WHERE group_id = $1", &unrelated).await, 1);
+    }
+
+    #[tokio::test]
+    async fn cannot_delete_someone_elses_group() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let owner = fixtures::user(p, None).await;
+        let intruder = fixtures::user(p, None).await;
+        let intruder_email = fixtures::email_of(p, &intruder).await;
+        let group = fixtures::group(p, &owner).await;
+        fixtures::channel(p, &owner, &group).await;
+
+        let res = delete_group(auth_cookies(&intruder_email, &intruder), State(db.inner_state()), Path(group.clone())).await;
+        assert!(res.is_err());
+        assert_eq!(count(p, "SELECT COUNT(*) FROM groups WHERE id = $1", &group).await, 1);
+        assert_eq!(count(p, "SELECT COUNT(*) FROM channels WHERE group_id = $1", &group).await, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_without_token_is_rejected() {
+        let db = crate::test_db!();
+        let res = delete_group(tower_cookies::Cookies::default(), State(db.inner_state()), Path("x".into())).await;
+        assert!(matches!(res, Err(AppError::Authentication(_))));
+    }
 }
