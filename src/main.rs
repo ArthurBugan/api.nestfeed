@@ -352,6 +352,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    use super::traces_endpoint_from_env;
     use std::sync::Mutex;
     use opentelemetry::global;
     use opentelemetry::trace::TracerProvider as _;
@@ -359,7 +360,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::Registry;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new();
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn clear_otel_env() {
         for var in [
