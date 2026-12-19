@@ -400,3 +400,17 @@ fn parse_duration(duration_str: &str) -> Result<i32, Box<dyn std::error::Error>>
     
     Ok(total_seconds)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_duration;
+
+    #[test]
+    fn parses_iso8601_durations() {
+        assert_eq!(parse_duration("PT1H2M3S").unwrap(), 3723);
+        assert_eq!(parse_duration("PT15M").unwrap(), 900);
+        assert_eq!(parse_duration("PT45S").unwrap(), 45);
+        assert_eq!(parse_duration("PT2H").unwrap(), 7200);
+        assert_eq!(parse_duration("PT0S").unwrap(), 0);
+    }
+}

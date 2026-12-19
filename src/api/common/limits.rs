@@ -146,3 +146,107 @@ pub async fn enforce_group_sharing_allowed(
         None => Err(AppError::NotFound("No active subscription plan found".to_string())),
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::fixtures;
+
+    fn is_permission(r: &Result<(), AppError>) -> bool {
+        matches!(r, Err(AppError::Permission(_)))
+    }
+
+    #[tokio::test]
+    async fn active_plan_is_the_latest_unexpired_one() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+        fixtures::subscribe(&db.pool, &user, "pro", Some(1)).await; // expired
+        fixtures::subscribe(&db.pool, &user, "free", None).await;
+
+        let plan = get_active_plan_limits(&db.pool, &user).await.unwrap();
+        assert_eq!(plan.max_groups, 3);
+        assert_eq!(plan.max_channels, 20);
+        assert!(!plan.can_create_subgroups);
+    }
+
+    #[tokio::test]
+    async fn no_plan_or_only_expired_plan_is_not_found() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+        assert!(matches!(get_active_plan_limits(&db.pool, &user).await, Err(AppError::NotFound(_))));
+
+        fixtures::subscribe(&db.pool, &user, "basic", Some(2)).await;
+        assert!(matches!(get_active_plan_limits(&db.pool, &user).await, Err(AppError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn usage_counts_are_scoped_to_user_and_group() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+        let other = fixtures::user(&db.pool, None).await;
+        let g1 = fixtures::group(&db.pool, &user).await;
+        let g2 = fixtures::group(&db.pool, &user).await;
+        let og = fixtures::group(&db.pool, &other).await;
+        fixtures::channel(&db.pool, &user, &g1).await;
+        fixtures::channel(&db.pool, &user, &g1).await;
+        fixtures::channel(&db.pool, &user, &g2).await;
+        fixtures::channel(&db.pool, &other, &og).await;
+
+        let usage = get_usage_counts(&db.pool, &user, &g1).await.unwrap();
+        assert_eq!(usage.channels_total, 3);
+        assert_eq!(usage.channels_in_group, 2);
+        assert_eq!(usage.groups_total, 2);
+    }
+
+    #[tokio::test]
+    async fn free_plan_blocks_fourth_group_and_subgroups() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+        fixtures::subscribe(&db.pool, &user, "free", None).await;
+
+        assert!(is_permission(&enforce_group_creation_limit(&db.pool, &user, true).await));
+        for _ in 0..2 {
+            fixtures::group(&db.pool, &user).await;
+        }
+        assert!(enforce_group_creation_limit(&db.pool, &user, false).await.is_ok());
+        fixtures::group(&db.pool, &user).await;
+        assert!(is_permission(&enforce_group_creation_limit(&db.pool, &user, false).await));
+    }
+
+    #[tokio::test]
+    async fn basic_plan_allows_subgroups() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+        fixtures::subscribe(&db.pool, &user, "basic", None).await;
+        assert!(enforce_group_creation_limit(&db.pool, &user, true).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn channel_limit_counts_remaining_slots() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+        fixtures::subscribe(&db.pool, &user, "free", None).await;
+        let group = fixtures::group(&db.pool, &user).await;
+        for _ in 0..18 {
+            fixtures::channel(&db.pool, &user, &group).await;
+        }
+        assert!(enforce_channel_addition_limit(&db.pool, &user, &group, 2).await.is_ok());
+        assert!(is_permission(&enforce_channel_addition_limit(&db.pool, &user, &group, 3).await));
+    }
+
+    #[tokio::test]
+    async fn only_paid_plans_can_share_groups() {
+        let db = crate::test_db!();
+        let free = fixtures::user(&db.pool, None).await;
+        let basic = fixtures::user(&db.pool, None).await;
+        let pro = fixtures::user(&db.pool, None).await;
+        let none = fixtures::user(&db.pool, None).await;
+        fixtures::subscribe(&db.pool, &free, "free", None).await;
+        fixtures::subscribe(&db.pool, &basic, "basic", None).await;
+        fixtures::subscribe(&db.pool, &pro, "pro", None).await;
+
+        assert!(is_permission(&enforce_group_sharing_allowed(&db.pool, &free).await));
+        assert!(enforce_group_sharing_allowed(&db.pool, &basic).await.is_ok());
+        assert!(enforce_group_sharing_allowed(&db.pool, &pro).await.is_ok());
+        assert!(matches!(enforce_group_sharing_allowed(&db.pool, &none).await, Err(AppError::NotFound(_))));
+    }
+}

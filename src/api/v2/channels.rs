@@ -488,11 +488,10 @@ pub async fn patch_channel(
         builder.push_bind(&channel_id);
         builder.push(" RETURNING *");
 
+        tracing::debug!("patch_channel: Executing update query: {:?}", builder.sql());
         let query = builder.build_query_as::<Channel>();
 
         let update_timeout = tokio::time::Duration::from_millis(5000);
-
-        tracing::debug!("patch_channel: Executing update query: {:?}", query.sql());
 
         let updated_channel: Channel = timeout_query(update_timeout, query.fetch_one(&db))
             .await

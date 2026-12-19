@@ -165,3 +165,17 @@ pub async fn get_link_statistics(
 
     Ok(Json(statistics))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::generate_id;
+
+    #[test]
+    fn ids_are_url_safe() {
+        for _ in 0..200 {
+            let id = generate_id();
+            assert!(!id.is_empty());
+            assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "{id}");
+        }
+    }
+}

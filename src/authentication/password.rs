@@ -373,3 +373,91 @@ pub async fn store_token(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::fixtures;
+
+    #[tokio::test]
+    async fn hash_round_trips_and_uses_argon2id() {
+        let hash = compute_password_hash("s3cret-pass".into()).await.unwrap();
+        assert!(hash.starts_with("$argon2id$v=19$m=15000,t=2,p=1$"), "{hash}");
+        assert!(verify_password_hash(&hash, "s3cret-pass").is_ok());
+        assert!(matches!(verify_password_hash(&hash, "wrong"), Err(AppError::Authentication(_))));
+    }
+
+    #[tokio::test]
+    async fn same_password_gets_a_fresh_salt() {
+        let a = compute_password_hash("same".into()).await.unwrap();
+        let b = compute_password_hash("same".into()).await.unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn malformed_hash_is_rejected() {
+        assert!(verify_password_hash("not-a-phc-string", "x").is_err());
+    }
+
+    async fn creds(email: String, password: &str) -> Credentials {
+        Credentials { email, password: password.to_string() }
+    }
+
+    #[tokio::test]
+    async fn validate_credentials_accepts_right_password_only() {
+        let db = crate::test_db!();
+        let hash = compute_password_hash("correct horse".into()).await.unwrap();
+        let user = fixtures::user(&db.pool, Some(&hash)).await;
+        let email = fixtures::email_of(&db.pool, &user).await;
+
+        let ok = validate_credentials(&creds(email.clone(), "correct horse").await, &db.pool).await;
+        assert_eq!(ok.unwrap(), user);
+
+        let bad = validate_credentials(&creds(email, "battery staple").await, &db.pool).await;
+        assert!(matches!(bad, Err(AppError::Authentication(_))));
+    }
+
+    #[tokio::test]
+    async fn unknown_email_fails_authentication() {
+        let db = crate::test_db!();
+        let res = validate_credentials(&creds("ghost@test.local".into(), "whatever").await, &db.pool).await;
+        assert!(matches!(res, Err(AppError::Authentication(_))));
+    }
+
+    #[tokio::test]
+    async fn oauth_only_account_is_told_to_use_provider() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+        let email = fixtures::email_of(&db.pool, &user).await;
+        let res = validate_credentials(&creds(email, "anything").await, &db.pool).await;
+        assert!(matches!(res, Err(AppError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn store_token_sets_recovery_token_in_transaction() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+
+        let mut tx = db.pool.begin().await.unwrap();
+        store_token(&mut tx, &Some(user.clone()), "reset-token-123").await.unwrap();
+        tx.commit().await.unwrap();
+
+        let found = crate::api::v1::user::get_password_confirmation_token_from_user(&db.pool, "reset-token-123".into())
+            .await
+            .unwrap();
+        assert_eq!(found, user);
+    }
+
+    #[tokio::test]
+    async fn rolled_back_token_is_not_stored() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+
+        let mut tx = db.pool.begin().await.unwrap();
+        store_token(&mut tx, &Some(user), "never-committed").await.unwrap();
+        tx.rollback().await.unwrap();
+
+        let res = crate::api::v1::user::get_password_confirmation_token_from_user(&db.pool, "never-committed".into()).await;
+        assert!(res.is_err());
+    }
+}

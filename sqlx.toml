@@ -1,0 +1,5 @@
+# sea-orm also enables sqlx's `time` and `rust_decimal` features; pin the
+# types the query!() macros map to so they keep producing chrono/bigdecimal.
+[macros.preferred-crates]
+date-time = "chrono"
+numeric = "bigdecimal"

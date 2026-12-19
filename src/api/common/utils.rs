@@ -151,3 +151,66 @@ pub async fn is_editor_or_owner(
 
     Ok(is_editor_or_admin)
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::fixtures;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn timeout_query_maps_outcomes() {
+        let ok: Result<i32, sqlx::Error> = Ok(7);
+        assert_eq!(timeout_query(Duration::from_secs(1), async { ok }).await.unwrap(), 7);
+
+        let missing = timeout_query::<i32, _>(Duration::from_secs(1), async { Err(sqlx::Error::RowNotFound) }).await;
+        assert!(matches!(missing, Err(AppError::NotFound(_))));
+
+        let slow = timeout_query::<i32, _>(Duration::from_millis(10), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(1)
+        })
+        .await;
+        assert!(matches!(slow, Err(AppError::Database(_))));
+    }
+
+    #[tokio::test]
+    async fn role_checks_follow_membership() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let owner = fixtures::user(p, None).await;
+        let admin = fixtures::user(p, None).await;
+        let editor = fixtures::user(p, None).await;
+        let viewer = fixtures::user(p, None).await;
+        let stranger = fixtures::user(p, None).await;
+        let group = fixtures::group(p, &owner).await;
+        fixtures::member(p, &group, &admin, "admin").await;
+        fixtures::member(p, &group, &editor, "editor").await;
+        fixtures::member(p, &group, &viewer, "viewer").await;
+
+        // (user, owner_or_admin, editor_or_admin, editor_or_owner)
+        let cases = [
+            (&owner, true, false, true),
+            (&admin, true, true, true),
+            (&editor, false, true, true),
+            (&viewer, false, false, false),
+            (&stranger, false, false, false),
+        ];
+        for (user, oa, ea, eo) in cases {
+            assert_eq!(is_owner_or_admin(p, &group, user).await.unwrap(), oa, "owner_or_admin {user}");
+            assert_eq!(is_editor_or_admin(p, &group, user).await.unwrap(), ea, "editor_or_admin {user}");
+            assert_eq!(is_editor_or_owner(p, &group, user).await.unwrap(), eo, "editor_or_owner {user}");
+        }
+    }
+
+    #[tokio::test]
+    async fn membership_in_one_group_grants_nothing_in_another() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let owner = fixtures::user(p, None).await;
+        let admin = fixtures::user(p, None).await;
+        let g1 = fixtures::group(p, &owner).await;
+        let g2 = fixtures::group(p, &owner).await;
+        fixtures::member(p, &g1, &admin, "admin").await;
+        assert!(!is_owner_or_admin(p, &g2, &admin).await.unwrap());
+    }
+}
