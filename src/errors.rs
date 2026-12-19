@@ -188,3 +188,51 @@ impl From<reqwest::Error> for AppError {
         AppError::ExternalService(anyhow::Error::new(err).context(context))
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    async fn status_and_body(err: AppError) -> (StatusCode, serde_json::Value) {
+        let resp = err.into_response();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn variants_map_to_http_status() {
+        let cases = [
+            (AppError::Authentication(anyhow::anyhow!("x")), StatusCode::UNAUTHORIZED),
+            (AppError::Validation("x".into()), StatusCode::BAD_REQUEST),
+            (AppError::BadRequest("x".into()), StatusCode::BAD_REQUEST),
+            (AppError::NotFound("x".into()), StatusCode::NOT_FOUND),
+            (AppError::Permission(anyhow::anyhow!("x")), StatusCode::FORBIDDEN),
+            (AppError::Conflict("x".into()), StatusCode::CONFLICT),
+            (AppError::ExternalService(anyhow::anyhow!("x")), StatusCode::BAD_GATEWAY),
+            (AppError::Database(anyhow::anyhow!("x")), StatusCode::INTERNAL_SERVER_ERROR),
+            (AppError::Unexpected(anyhow::anyhow!("x")), StatusCode::INTERNAL_SERVER_ERROR),
+        ];
+        for (err, expected) in cases {
+            let label = err.to_string();
+            let (status, body) = status_and_body(err).await;
+            assert_eq!(status, expected, "{label}");
+            assert_eq!(body["status"], expected.as_u16());
+        }
+    }
+
+    #[tokio::test]
+    async fn validation_errors_carry_field_map() {
+        let mut errors = HashMap::new();
+        errors.insert("email".to_string(), vec!["required".to_string()]);
+        let (status, body) = status_and_body(AppError::ValidationErrors(errors)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errors"]["email"][0], "required");
+    }
+
+    #[test]
+    fn row_not_found_becomes_not_found() {
+        assert!(matches!(AppError::from(sqlx::Error::RowNotFound), AppError::NotFound(_)));
+        assert!(matches!(AppError::from(sqlx::Error::PoolTimedOut), AppError::Database(_)));
+    }
+}

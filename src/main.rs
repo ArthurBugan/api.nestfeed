@@ -6,6 +6,9 @@ mod errors;
 mod api;
 mod system;
 
+#[cfg(test)]
+mod test_support;
+
 use crate::api::v1::routes::create_v1_routes;
 use crate::api::v2::create_v2_router;
 use crate::api::v3::create_v3_router;
