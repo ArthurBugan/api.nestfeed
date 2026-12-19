@@ -146,6 +146,9 @@ impl VideoSyncService {
             .collect()
             .await;
 
+        let attempted = results.len();
+        let mut failed = 0usize;
+        let mut last_error: Option<AppError> = None;
         for (channel_id, result) in results {
             match result {
                 Ok(count) => {
@@ -154,7 +157,18 @@ impl VideoSyncService {
                 }
                 Err(e) => {
                     error!("Failed to sync videos for channel {}: {:?}", channel_id, e);
+                    failed += 1;
+                    last_error = Some(e);
                 }
+            }
+        }
+
+        // One failing channel should not fail the group, but if every channel
+        // failed (revoked token, quota exhausted) report it instead of a
+        // misleading "synced 0 videos".
+        if failed == attempted {
+            if let Some(e) = last_error {
+                return Err(e);
             }
         }
 
