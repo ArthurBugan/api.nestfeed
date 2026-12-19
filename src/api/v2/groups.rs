@@ -1308,7 +1308,7 @@ mod tests {
             .await
             .unwrap();
 
-        delete_group(auth_cookies(&email, &owner), State(db.inner_state()), Path(root.clone()))
+        let _ = delete_group(auth_cookies(&email, &owner), State(db.inner_state()), Path(root.clone()))
             .await
             .expect("delete succeeds");
 
