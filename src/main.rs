@@ -260,6 +260,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .pool_max_idle_per_host(20)
         .build()?;
 
+    crate::api::v3::services::anime_import::spawn_scheduler(db.clone(), http_client.clone());
+
     let app_state = InnerState {
         db,
         sea_db,
