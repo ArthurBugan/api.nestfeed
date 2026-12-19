@@ -552,6 +552,7 @@ mod tests {
             sea_db,
             redis_cache,
             email_client,
+            http_client: reqwest::Client::new(),
             oauth_clients,
         }
     }
