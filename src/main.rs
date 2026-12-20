@@ -302,7 +302,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ])
         .allow_headers([CONTENT_TYPE, HeaderName::from_static("x-correlation-id"), HeaderName::from_static("x-request-id")])
         .allow_origin(origins)
-        .allow_credentials(true);
+        .allow_credentials(true)
+        // Let browsers reuse a preflight answer for 2 hours (Chrome's cap)
+        // instead of the 5-second default. The web app's requests carry
+        // x-correlation-id, so without this every API call from a far-away
+        // visitor paid an extra OPTIONS round trip before the real request.
+        .max_age(std::time::Duration::from_secs(2 * 60 * 60));
 
     // Build the main application with versioned routes
     tracing::info!("Building application router with versioned routes");
