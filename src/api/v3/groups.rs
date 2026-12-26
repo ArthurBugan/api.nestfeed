@@ -1,4 +1,5 @@
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::page_window;
 use crate::api::common::permissions::{require_group_role, GroupRole};
 use anyhow::Result;
 use axum::{
@@ -56,9 +57,7 @@ pub async fn all_groups_v3(
         ..
     } = inner;
 
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(10).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (page, limit, offset) = page_window(params.page, params.limit, 10, 100);
 
     let cache_key = redis_cache
         .user_key(
@@ -106,9 +105,6 @@ pub async fn all_groups_v3(
         .await?;
 
     let total_result = total_result_u64.try_into().unwrap();
-    let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
-    let has_next = page < total_pages;
-    let has_prev = page > 1;
 
     let _order_expr = Expr::cust(
         "CASE WHEN groups.display_order = 0 OR groups.display_order IS NULL THEN 100 ELSE 0 END",
@@ -186,14 +182,7 @@ pub async fn all_groups_v3(
 
     let response = PaginatedResponse {
         data: out,
-        pagination: PaginationInfo {
-            page,
-            limit,
-            total: total_result,
-            total_pages,
-            has_next,
-            has_prev,
-        },
+        pagination: PaginationInfo::new(page, limit, total_result),
     };
 
     let _ = redis_cache.set_json(&cache_key, &response, 300).await;
@@ -367,9 +356,7 @@ pub async fn get_group_videos(
     )
     .await?;
 
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(20).clamp(1, 50);
-    let offset = (page - 1) * limit;
+    let (page, limit, offset) = page_window(params.page, params.limit, 20, 50);
 
     let channel_id = params.channel_id;
 
@@ -384,9 +371,6 @@ pub async fn get_group_videos(
     let total_count = count_query.count(&sea_db).await?;
 
     let total_result: i64 = total_count.try_into().unwrap_or(0);
-    let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
-    let has_next = page < total_pages;
-    let has_prev = page > 1;
 
     let mut videos_query = videos::Entity::find()
         .filter(videos::Column::GroupId.eq(&group_id))
@@ -407,14 +391,7 @@ pub async fn get_group_videos(
 
     let response = PaginatedResponse {
         data: video_responses,
-        pagination: PaginationInfo {
-            page,
-            limit,
-            total: total_result,
-            total_pages,
-            has_next,
-            has_prev,
-        },
+        pagination: PaginationInfo::new(page, limit, total_result),
     };
 
     Ok(Json(response))
@@ -583,9 +560,7 @@ pub async fn get_groupshelf_groups(
         ..
     } = inner;
 
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(10).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (page, limit, offset) = page_window(params.page, params.limit, 10, 100);
 
     let cache_key = redis_cache
         .user_key(&user_id, &format!("groupshelf:{}:{}", page, limit))
@@ -603,9 +578,6 @@ pub async fn get_groupshelf_groups(
     let total_result_u64 = count_q.count(&sea_db).await?;
 
     let total_result = total_result_u64.try_into().unwrap();
-    let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
-    let has_next = page < total_pages;
-    let has_prev = page > 1;
 
     let data_q = groups::Entity::find()
         .filter(groups::Column::EnableGroupshelf.eq(true))
@@ -679,14 +651,7 @@ pub async fn get_groupshelf_groups(
 
     let response = PaginatedResponse {
         data: out,
-        pagination: PaginationInfo {
-            page,
-            limit,
-            total: total_result,
-            total_pages,
-            has_next,
-            has_prev,
-        },
+        pagination: PaginationInfo::new(page, limit, total_result),
     };
 
     let _ = redis_cache.set_json(&cache_key, &response, 300).await;

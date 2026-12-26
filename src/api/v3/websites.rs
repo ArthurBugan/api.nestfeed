@@ -1,4 +1,5 @@
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::page_window;
 use anyhow::Result;
 use axum::{
     extract::{Query, State},
@@ -55,9 +56,7 @@ pub async fn all_websites_v3(
         ..
     } = inner;
 
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(25).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (page, limit, offset) = page_window(params.page, params.limit, 25, 100);
 
     let cache_key = redis_cache
         .user_key(
@@ -123,20 +122,9 @@ pub async fn all_websites_v3(
         Vec::new()
     };
 
-    let total_pages = ((total_count as f64) / (limit as f64)).ceil() as u32;
-    let has_next = page < total_pages;
-    let has_prev = page > 1;
-
     let response = PaginatedResponse {
         data: page_data,
-        pagination: PaginationInfo {
-            total: total_count,
-            page,
-            limit,
-            total_pages,
-            has_next,
-            has_prev,
-        },
+        pagination: PaginationInfo::new(page, limit, total_count),
     };
 
     let _ = redis_cache.set_json(&cache_key, &response, 300).await;

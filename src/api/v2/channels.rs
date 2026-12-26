@@ -87,7 +87,7 @@ pub async fn all_channels(
     let InnerState { db, .. } = inner.clone();
 
     let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(25).clamp(1, 100); // Cap at 100 items per page
+    let limit = params.limit.unwrap_or(25).clamp(1, 100);
     let offset = (page - 1) * limit;
 
     let redis_cache = &inner.redis_cache;

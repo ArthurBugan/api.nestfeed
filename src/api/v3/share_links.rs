@@ -1,4 +1,5 @@
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::page_window;
 use crate::api::common::permissions::{require_group_role, GroupRole};
 use anyhow::Result;
 use axum::{
@@ -74,9 +75,7 @@ pub async fn list_share_links(
         ..
     } = inner;
 
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (page, limit, offset) = page_window(params.page, params.limit, 20, 100);
 
     let cache_key = redis_cache
         .user_key(
@@ -125,9 +124,6 @@ pub async fn list_share_links(
         .await?;
 
     let total_result = total_result_u64.try_into().unwrap();
-    let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
-    let has_next = page < total_pages;
-    let has_prev = page > 1;
 
     let mut data_q = share_links::Entity::find()
         .join(JoinType::LeftJoin, share_links::Relation::Groups.def())
@@ -165,14 +161,7 @@ pub async fn list_share_links(
 
     let response = PaginatedResponse {
         data: share_links_result,
-        pagination: PaginationInfo {
-            page,
-            limit,
-            total: total_result,
-            total_pages,
-            has_next,
-            has_prev,
-        },
+        pagination: PaginationInfo::new(page, limit, total_result),
     };
 
     let _ = redis_cache.set_json(&cache_key, &response, 300).await;
