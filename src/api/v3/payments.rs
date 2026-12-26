@@ -9,6 +9,7 @@ use axum::{body::Bytes, extract::State, http::HeaderMap, Json};
 use base64::Engine as _;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
+use sea_orm::QueryOrder;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -540,6 +541,26 @@ pub async fn handle_dodo_subscription_webhook(
     }
 }
 
+/// The user's Dodo subscriptions that are still running. Active means not
+/// yet ended, as everywhere else: Dodo subscriptions carry their next
+/// billing date in `ended_at`, so "ended_at IS NULL" never found them.
+async fn active_paid_subscriptions(
+    db: &sea_orm::DatabaseConnection,
+    user_id: &str,
+) -> Result<Vec<subscription_plans_users::Model>, AppError> {
+    Ok(subscription_plans_users::Entity::find()
+        .filter(subscription_plans_users::Column::UserId.eq(user_id))
+        .filter(subscription_plans_users::Column::ExternalSubscriptionId.is_not_null())
+        .filter(
+            sea_orm::Condition::any()
+                .add(subscription_plans_users::Column::EndedAt.is_null())
+                .add(subscription_plans_users::Column::EndedAt.gt(Utc::now().fixed_offset())),
+        )
+        .order_by_desc(subscription_plans_users::Column::StartedAt)
+        .all(db)
+        .await?)
+}
+
 /// Cancel the user's subscription
 #[tracing::instrument(name = "Cancel user subscription", skip(inner))]
 pub async fn cancel_subscription(
@@ -550,11 +571,7 @@ pub async fn cancel_subscription(
 
     info!("Canceling subscription for user: {}", user_id);
 
-    let active_subscriptions = subscription_plans_users::Entity::find()
-        .filter(subscription_plans_users::Column::UserId.eq(user_id.clone()))
-        .filter(subscription_plans_users::Column::EndedAt.is_null())
-        .all(db)
-        .await?;
+    let active_subscriptions = active_paid_subscriptions(db, &user_id).await?;
 
     if active_subscriptions.is_empty() {
         return Ok(Json(ApiResponse::success(
@@ -843,5 +860,30 @@ mod tests {
             db_plan_name("Enterprise"),
             Err(AppError::BadRequest(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn dodo_subscriptions_with_a_billing_date_are_active() {
+        let db = crate::test_db!();
+        sqlx::query("INSERT INTO subscription_plans (name, max_channels, max_groups) VALUES ('Groupify Pro Monthly', 999999, 99999)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let user = fixtures::user(&db.pool, None).await;
+        fixtures::subscribe(&db.pool, &user, "free", None).await;
+        activate_subscription_from_dodo_webhook(
+            &db.inner_state(),
+            &webhook(&user, "sub_9", "2099-01-01T00:00:00Z"),
+        )
+        .await
+        .unwrap();
+
+        let active = active_paid_subscriptions(&db.sea, &user).await.unwrap();
+        assert_eq!(
+            active.len(),
+            1,
+            "the Dodo subscription ends at its next billing date, in the future"
+        );
+        assert_eq!(active[0].external_subscription_id.as_deref(), Some("sub_9"));
     }
 }

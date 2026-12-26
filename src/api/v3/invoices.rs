@@ -1,5 +1,6 @@
 use crate::api::common::middleware::AuthUser;
 use axum::{extract::State, Json};
+use sea_orm::QueryOrder;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
 use tracing::error;
@@ -44,15 +45,16 @@ pub async fn get_invoice_history(
 
     let dodo = crate::api::v3::payments::DodoClient::from_env(&http_client)?;
 
-    let active_sub = subscription_plans_users::Entity::find()
+    // Invoices include past payments: use the latest Dodo customer id on any
+    // subscription, ended or not. (Only "ended_at IS NULL" rows were looked
+    // at, which Dodo subscriptions never are.)
+    let customer_id = subscription_plans_users::Entity::find()
         .filter(subscription_plans_users::Column::UserId.eq(user_id.clone()))
-        .filter(subscription_plans_users::Column::EndedAt.is_null())
+        .filter(subscription_plans_users::Column::ExternalCustomerId.is_not_null())
+        .order_by_desc(subscription_plans_users::Column::StartedAt)
         .one(&sea_db)
-        .await?;
-
-    let customer_id = active_sub
-        .as_ref()
-        .and_then(|s| s.external_customer_id.clone());
+        .await?
+        .and_then(|s| s.external_customer_id);
 
     let items = if let Some(ref cus_id) = customer_id {
         let response = dodo
