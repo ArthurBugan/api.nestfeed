@@ -86,9 +86,10 @@ pub async fn apple_callback(
         AppError::Authentication(anyhow::anyhow!("No email in Apple id_token"))
     })?;
 
-    let expires_at = crate::api::v1::auth::calculate_token_expiry(
-        Some(std::time::Duration::from_secs(token.expires_in as u64))
-    ).await;
+    let expires_at = crate::api::v1::auth::calculate_token_expiry(Some(
+        std::time::Duration::from_secs(token.expires_in as u64),
+    ))
+    .await;
     let access_token = token.access_token;
     let refresh_token = token.refresh_token.unwrap_or_default();
 
@@ -197,7 +198,6 @@ pub async fn apple_mobile_auth(
     State(inner): State<InnerState>,
     Json(payload): Json<AppleMobileAuthRequest>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
-
     let InnerState {
         db,
         redis_cache,

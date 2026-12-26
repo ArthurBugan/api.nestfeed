@@ -16,13 +16,24 @@ fn generation_key(user_id: &str) -> String {
 }
 
 impl RedisCache {
-    pub async fn get_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
+    pub async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Option<T>> {
         let mut conn = self.pool.get().await?;
         let v: Option<String> = conn.get(key).await?;
-        Ok(match v { Some(s) => Some(serde_json::from_str(&s)?), None => None })
+        Ok(match v {
+            Some(s) => Some(serde_json::from_str(&s)?),
+            None => None,
+        })
     }
 
-    pub async fn set_json<T: serde::Serialize>(&self, key: &str, value: &T, ttl_secs: u64) -> anyhow::Result<()> {
+    pub async fn set_json<T: serde::Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl_secs: u64,
+    ) -> anyhow::Result<()> {
         let mut conn = self.pool.get().await?;
         let s = serde_json::to_string(value)?;
         conn.set_ex::<_, _, ()>(key, s, ttl_secs).await?;
@@ -79,7 +90,10 @@ mod tests {
         for key in [&groups, &channel, &bobs] {
             cache.set_json(key, &"cached", 60).await.unwrap();
         }
-        assert_eq!(cache.get_json::<String>(&groups).await.unwrap().as_deref(), Some("cached"));
+        assert_eq!(
+            cache.get_json::<String>(&groups).await.unwrap().as_deref(),
+            Some("cached")
+        );
 
         cache.invalidate_user(&alice).await;
 
@@ -88,6 +102,10 @@ mod tests {
             assert_ne!(&fresh, old);
             assert_eq!(cache.get_json::<String>(&fresh).await.unwrap(), None);
         }
-        assert_eq!(cache.user_key(&bob, "groups:1:25:").await, bobs, "other users keep their cache");
+        assert_eq!(
+            cache.user_key(&bob, "groups:1:25:").await,
+            bobs,
+            "other users keep their cache"
+        );
     }
 }

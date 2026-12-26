@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{FromRow, PgPool};
 
-use crate::InnerState;
 use crate::api::common::middleware::AuthUser;
+use crate::InnerState;
 
 #[derive(Serialize, Deserialize, FromRow, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -22,7 +22,7 @@ pub struct Channel {
     pub thumbnail: String,
     pub new_content: Option<bool>,
 
-     #[serde(rename = "content_type")]
+    #[serde(rename = "content_type")]
     pub content_type: String,
 
     pub url: Option<String>,
@@ -77,16 +77,13 @@ pub async fn replace_youtube_channels(
 
 #[tracing::instrument(name = "Count all channels", skip(db), fields(user_id = %user_id))]
 pub async fn count_all_channels(user_id: String, db: &PgPool) -> Result<i64, AppError> {
-
     let count: i64 =
         match sqlx::query_scalar("SELECT COUNT(*) FROM youtube_channels where user_id = $1")
             .bind(&user_id)
             .fetch_one(db)
             .await
         {
-            Ok(count) => {
-                count
-            }
+            Ok(count) => count,
             Err(e) => {
                 tracing::error!(
                     "count_all_channels: Database error while counting channels: {:?}",
@@ -109,16 +106,18 @@ async fn bulk_insert_channels(
     let mut ids = Vec::with_capacity(channels.len());
     for channel in channels {
         ids.push(
-            channel
-                .id
-                .clone()
-                .ok_or_else(|| AppError::Validation(format!("Channel {} has no ID", channel.name)))?,
+            channel.id.clone().ok_or_else(|| {
+                AppError::Validation(format!("Channel {} has no ID", channel.name))
+            })?,
         );
     }
     let names: Vec<&str> = channels.iter().map(|c| c.name.as_str()).collect();
     let thumbnails: Vec<&str> = channels.iter().map(|c| c.thumbnail.as_str()).collect();
     let new_content: Vec<bool> = channels.iter().map(|c| c.new_content).collect();
-    let channel_ids: Vec<String> = channels.iter().map(|c| format!("{}/{}", user_id, c.channel_id)).collect();
+    let channel_ids: Vec<String> = channels
+        .iter()
+        .map(|c| format!("{}/{}", user_id, c.channel_id))
+        .collect();
     let urls: Vec<&str> = channels.iter().map(|c| c.url.as_str()).collect();
 
     sqlx::query(

@@ -1,5 +1,5 @@
 //! YouTube Video Sync Service
-//! 
+//!
 //! This module handles syncing videos from YouTube API to the local database.
 //! Quota-efficient: uses playlistItems.list (1 unit) + videos.list (1 unit) per channel
 //! instead of search.list (100 units).
@@ -7,9 +7,7 @@
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
-};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use tracing::{error, info};
 
@@ -115,10 +113,7 @@ impl VideoSyncService {
     /// Shared http client comes from app state so connection pools are
     /// reused across requests instead of being rebuilt per call.
     pub fn new(db: DatabaseConnection, http_client: Client) -> Self {
-        Self {
-            db,
-            http_client,
-        }
+        Self { db, http_client }
     }
 
     /// Sync videos for all channels in a group
@@ -139,7 +134,11 @@ impl VideoSyncService {
         const CONCURRENCY: usize = 4;
         let results: Vec<(String, Result<usize, AppError>)> = stream::iter(channel_ids)
             .map(|channel_id| async move {
-                (channel_id.clone(), self.sync_channel_videos(user_id, group_id, &channel_id, google_token).await)
+                (
+                    channel_id.clone(),
+                    self.sync_channel_videos(user_id, group_id, &channel_id, google_token)
+                        .await,
+                )
             })
             .buffer_unordered(CONCURRENCY)
             .collect()
@@ -174,7 +173,7 @@ impl VideoSyncService {
             "Total videos synced for group {}: {}",
             group_id, total_synced
         );
-        
+
         Ok(total_synced)
     }
 
@@ -186,30 +185,37 @@ impl VideoSyncService {
         google_token: &str,
     ) -> Result<usize, AppError> {
         let max_results = 10;
-        
+
         // Step 1: Get existing video IDs from DB for this channel (no API call)
         let existing_videos = self.get_existing_video_ids(channel_id).await?;
-        
-        let playlist_video_ids = self.fetch_uploads_playlist(channel_id, google_token, max_results).await?;
-        
+
+        let playlist_video_ids = self
+            .fetch_uploads_playlist(channel_id, google_token, max_results)
+            .await?;
+
         if playlist_video_ids.is_empty() {
-            info!("No videos found in uploads playlist for channel: {}", channel_id);
+            info!(
+                "No videos found in uploads playlist for channel: {}",
+                channel_id
+            );
             return Ok(0);
         }
-        
+
         // Step 3: Filter out videos we already have and were updated < 24h ago
         let video_ids_to_fetch: Vec<String> = playlist_video_ids
             .into_iter()
             .filter(|vid| !existing_videos.contains(vid))
             .collect();
-        
+
         if video_ids_to_fetch.is_empty() {
             info!("All videos already synced for channel: {}", channel_id);
             return Ok(0);
         }
 
-        let videos_response = self.fetch_video_details(&video_ids_to_fetch, google_token).await?;
-        
+        let videos_response = self
+            .fetch_video_details(&video_ids_to_fetch, google_token)
+            .await?;
+
         let mut synced_count = 0;
 
         for item in videos_response.items {
@@ -219,9 +225,10 @@ impl VideoSyncService {
                     .as_ref()
                     .and_then(|cd| parse_duration(&cd.duration).ok());
 
-                let views_count = item.statistics.as_ref().and_then(|s| {
-                    s.view_count.as_ref().and_then(|v| v.parse::<i32>().ok())
-                });
+                let views_count = item
+                    .statistics
+                    .as_ref()
+                    .and_then(|s| s.view_count.as_ref().and_then(|v| v.parse::<i32>().ok()));
 
                 let thumbnail = snippet
                     .thumbnails
@@ -243,13 +250,15 @@ impl VideoSyncService {
                     description: Set(Some(snippet.description)),
                     thumbnail: Set(thumbnail),
                     url: Set(Some(video_url)),
-                    published_at: Set(Some(DateTime::parse_from_rfc3339(&snippet.published_at)
-                        .map_err(|e| {
-                            error!("Failed to parse published_at: {:?}", e);
-                            AppError::BadRequest("Invalid published_at format".to_string())
-                        })?
-                        .with_timezone(&Utc)
-                        .naive_utc())),
+                    published_at: Set(Some(
+                        DateTime::parse_from_rfc3339(&snippet.published_at)
+                            .map_err(|e| {
+                                error!("Failed to parse published_at: {:?}", e);
+                                AppError::BadRequest("Invalid published_at format".to_string())
+                            })?
+                            .with_timezone(&Utc)
+                            .naive_utc(),
+                    )),
                     content_type: Set("youtube".to_string()),
                     external_id: Set(Some(item.id.clone())),
                     duration_seconds: Set(duration_seconds),
@@ -280,7 +289,7 @@ impl VideoSyncService {
                 error!("Database error fetching existing videos: {:?}", e);
                 AppError::SeaORM(e)
             })?;
-        
+
         Ok(videos.into_iter().filter_map(|v| v.external_id).collect())
     }
 
@@ -329,7 +338,11 @@ impl VideoSyncService {
             AppError::ExternalService(anyhow::Error::new(e))
         })?;
 
-        Ok(data.items.into_iter().map(|i| i.content_details.video_id).collect())
+        Ok(data
+            .items
+            .into_iter()
+            .map(|i| i.content_details.video_id)
+            .collect())
     }
 
     /// Fetch video details by IDs (1 quota unit for up to 50 videos)
@@ -373,10 +386,10 @@ impl VideoSyncService {
 
 fn parse_duration(duration_str: &str) -> Result<i32, Box<dyn std::error::Error>> {
     let duration_str = duration_str.trim_start_matches("PT");
-    
+
     let mut total_seconds = 0i32;
     let mut current_num = String::new();
-    
+
     for c in duration_str.chars() {
         if c.is_ascii_digit() {
             current_num.push(c);
@@ -391,7 +404,7 @@ fn parse_duration(duration_str: &str) -> Result<i32, Box<dyn std::error::Error>>
             current_num.clear();
         }
     }
-    
+
     Ok(total_seconds)
 }
 

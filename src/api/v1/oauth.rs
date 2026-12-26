@@ -6,8 +6,13 @@ use oauth2::{
 use std::sync::OnceLock;
 
 /// An OAuth client with its authorization and token endpoints configured.
-pub type BasicClient =
-    oauth2::basic::BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+pub type BasicClient = oauth2::basic::BasicClient<
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointSet,
+>;
 
 /// HTTP client for OAuth token requests. Redirects are disabled, as the
 /// oauth2 crate requires, so a token endpoint can't bounce the request
@@ -31,16 +36,18 @@ fn build_client(
 ) -> BasicClient {
     BasicClientBuilder::new(ClientId::new(client_id))
         .set_client_secret(ClientSecret::new(client_secret))
-        .set_auth_uri(AuthUrl::new(auth_url.to_string()).expect("Invalid authorization endpoint URL"))
+        .set_auth_uri(
+            AuthUrl::new(auth_url.to_string()).expect("Invalid authorization endpoint URL"),
+        )
         .set_token_uri(TokenUrl::new(token_url.to_string()).expect("Invalid token endpoint URL"))
         .set_redirect_uri(RedirectUrl::new(redirect_url).expect("Invalid redirect URL"))
 }
+use base64::{engine::general_purpose, Engine as _};
+use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::FromRow;
-use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-use base64::{Engine as _, engine::general_purpose};
 
 use crate::errors::AppError;
 
@@ -146,7 +153,6 @@ pub async fn exchange_apple_code(
 
 #[tracing::instrument(name = "Build Google OAuth client", skip(client_id, client_secret))]
 pub fn build_google_oauth_client(client_id: String, client_secret: String) -> BasicClient {
-
     let redirect_url = std::env::var("GOOGLE_REDIRECT_URL")
         .unwrap_or_else(|_| "https://coolify.nestfeed.app/api/auth/google_callback".to_string());
 
@@ -161,7 +167,6 @@ pub fn build_google_oauth_client(client_id: String, client_secret: String) -> Ba
 
 #[tracing::instrument(name = "Build Discord OAuth client", skip(client_id, client_secret))]
 pub fn build_discord_oauth_client(client_id: String, client_secret: String) -> BasicClient {
-
     let redirect_url = std::env::var("DISCORD_REDIRECT_URL")
         .unwrap_or_else(|_| "https://coolify.nestfeed.app/api/auth/discord_callback".to_string());
 
@@ -212,24 +217,32 @@ pub fn generate_apple_client_secret(
         })?;
 
     let key = EncodingKey::from_ec_pem(&private_key_bytes).map_err(|e| {
-        tracing::error!("Failed to create encoding key from Apple private key: {:?}", e);
+        tracing::error!(
+            "Failed to create encoding key from Apple private key: {:?}",
+            e
+        );
         AppError::ExternalService(anyhow::anyhow!("Invalid Apple private key PEM: {}", e))
     })?;
 
     encode(&header, &claims, &key).map_err(|e| {
         tracing::error!("Failed to encode Apple client secret JWT: {:?}", e);
-        AppError::ExternalService(anyhow::anyhow!("Failed to generate Apple client secret: {}", e))
+        AppError::ExternalService(anyhow::anyhow!(
+            "Failed to generate Apple client secret: {}",
+            e
+        ))
     })
 }
 
-#[tracing::instrument(name = "Build Apple OAuth client", skip(client_id, team_id, key_id, private_key))]
+#[tracing::instrument(
+    name = "Build Apple OAuth client",
+    skip(client_id, team_id, key_id, private_key)
+)]
 pub fn build_apple_oauth_client(
     client_id: String,
     team_id: String,
     key_id: String,
     private_key: String,
 ) -> BasicClient {
-
     let client_secret = generate_apple_client_secret(&team_id, &client_id, &key_id, &private_key)
         .expect("Failed to generate Apple client secret");
 
@@ -265,7 +278,9 @@ pub fn generate_auth_url(
             auth_request = auth_request
                 .add_scope(Scope::new("email".to_string()))
                 .add_scope(Scope::new("openid".to_string()))
-                .add_scope(Scope::new("https://www.googleapis.com/auth/youtube.readonly".to_string()))
+                .add_scope(Scope::new(
+                    "https://www.googleapis.com/auth/youtube.readonly".to_string(),
+                ))
                 .add_scope(Scope::new("profile".to_string()))
                 .set_response_type(&oauth2::ResponseType::new("code".to_string()))
                 .add_extra_param("prompt", "consent")
@@ -302,7 +317,11 @@ pub fn start_login(
     let auth_url = generate_auth_url(client, provider, origin);
     let state = url::Url::parse(&auth_url)
         .ok()
-        .and_then(|u| u.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned()))
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned())
+        })
         .unwrap_or_default();
     cookies.add(
         tower_cookies::Cookie::build((STATE_COOKIE, state))
@@ -324,7 +343,9 @@ pub fn verify_state(cookies: &tower_cookies::Cookies, state: Option<&str>) -> Re
     cookies.remove(tower_cookies::Cookie::build(STATE_COOKIE).path("/").build());
     match (expected, state) {
         (Some(expected), Some(state)) if !expected.is_empty() && expected == state => Ok(()),
-        _ => Err(AppError::Authentication(anyhow::anyhow!("Invalid OAuth state"))),
+        _ => Err(AppError::Authentication(anyhow::anyhow!(
+            "Invalid OAuth state"
+        ))),
     }
 }
 
@@ -337,7 +358,9 @@ pub async fn fetch_user_profile(
     if let OAuthProvider::Apple = provider {
         // Apple profile is typically in the id_token, not a separate endpoint.
         // For now, we'll return a placeholder or handle it in the callback.
-        return Err(AppError::ExternalService(anyhow::anyhow!("Apple profile must be extracted from id_token")));
+        return Err(AppError::ExternalService(anyhow::anyhow!(
+            "Apple profile must be extracted from id_token"
+        )));
     }
     let (url, auth_header) = match provider {
         OAuthProvider::Google => (
@@ -378,7 +401,9 @@ pub async fn fetch_user_profile(
     let email = user_data["email"].as_str().ok_or_else(|| {
         AppError::ExternalService(anyhow::anyhow!("No email in {} profile", provider.as_str()))
     })?;
-    let profile = UserProfile { email: email.to_string() };
+    let profile = UserProfile {
+        email: email.to_string(),
+    };
 
     Ok(profile)
 }
@@ -393,7 +418,6 @@ pub async fn update_user_session(
     provider: &OAuthProvider,
     original_email: &str,
 ) -> Result<(), AppError> {
-
     let user_id = get_or_create_user(db, email, provider).await?;
 
     // Store the provider's real expiry (calculate_token_expiry returns a
@@ -465,14 +489,21 @@ mod tests {
     use super::*;
 
     fn query(url: &str) -> std::collections::HashMap<String, String> {
-        url::Url::parse(url).unwrap().query_pairs().into_owned().collect()
+        url::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
     }
 
     #[test]
     fn google_auth_url_requests_offline_access() {
         let client = build_google_oauth_client("gid".into(), "gsecret".into());
         let url = generate_auth_url(&client, &OAuthProvider::Google, Some("web".into()));
-        assert!(url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"), "{url}");
+        assert!(
+            url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"),
+            "{url}"
+        );
         let q = query(&url);
         assert_eq!(q["client_id"], "gid");
         assert_eq!(q["response_type"], "code");
@@ -481,14 +512,20 @@ mod tests {
         assert!(q["scope"].contains("youtube.readonly"));
         assert!(q["state"].ends_with("-web"));
         assert!(q.contains_key("redirect_uri"));
-        assert!(!url.contains("gsecret"), "client secret must never be in the auth URL");
+        assert!(
+            !url.contains("gsecret"),
+            "client secret must never be in the auth URL"
+        );
     }
 
     #[test]
     fn discord_auth_url_uses_discord_endpoint() {
         let client = build_discord_oauth_client("did".into(), "dsecret".into());
         let url = generate_auth_url(&client, &OAuthProvider::Discord, None);
-        assert!(url.starts_with("https://discord.com/api/oauth2/authorize?"), "{url}");
+        assert!(
+            url.starts_with("https://discord.com/api/oauth2/authorize?"),
+            "{url}"
+        );
         let q = query(&url);
         assert_eq!(q["client_id"], "did");
         assert_eq!(q["scope"], "identify email");
@@ -520,7 +557,13 @@ mod state_tests {
             .to_str()
             .unwrap()
             .to_string();
-        let state = url::Url::parse(&location).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+        let state = url::Url::parse(&location)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
         assert_eq!(cookies.get(STATE_COOKIE).unwrap().value(), state);
         assert!(verify_state(&cookies, Some(&state)).is_ok());
     }
@@ -531,7 +574,10 @@ mod state_tests {
         assert!(verify_state(&cookies, Some("x")).is_err(), "no cookie");
 
         cookies.add(Cookie::new(STATE_COOKIE, "abc"));
-        assert!(verify_state(&cookies, Some("evil")).is_err(), "attacker state");
+        assert!(
+            verify_state(&cookies, Some("evil")).is_err(),
+            "attacker state"
+        );
 
         cookies.add(Cookie::new(STATE_COOKIE, "abc"));
         assert!(verify_state(&cookies, None).is_err(), "missing state");

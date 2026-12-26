@@ -1,5 +1,5 @@
-use anyhow::Result;
 use crate::api::common::middleware::AuthUser;
+use anyhow::Result;
 use axum::{
     extract::{Path, Query, State},
     Json,
@@ -75,16 +75,27 @@ pub async fn list_share_links(
     State(inner): State<InnerState>,
     Query(params): Query<ListShareLinksParams>,
 ) -> Result<Json<PaginatedResponse<ShareLinkResponse>>, AppError> {
-    let InnerState { sea_db, redis_cache, .. } = inner;
-
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let cache_key = redis_cache.user_key(&user_id, &format!("share_links:{}:{}:{}", page,
-        limit,
-        params.search.clone().unwrap_or_default())).await;
+    let cache_key = redis_cache
+        .user_key(
+            &user_id,
+            &format!(
+                "share_links:{}:{}:{}",
+                page,
+                limit,
+                params.search.clone().unwrap_or_default()
+            ),
+        )
+        .await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedResponse<ShareLinkResponse>>(&cache_key)
@@ -173,9 +184,7 @@ pub async fn list_share_links(
         },
     };
 
-    let _ = redis_cache
-        .set_json(&cache_key, &response, 300)
-        .await;
+    let _ = redis_cache.set_json(&cache_key, &response, 300).await;
 
     Ok(Json(response))
 }
@@ -186,8 +195,11 @@ pub async fn create_share_link(
     State(inner): State<InnerState>,
     Json(payload): Json<CreateShareLinkRequest>,
 ) -> Result<Json<ApiResponse<ShareLinkResponse>>, AppError> {
-    let InnerState { sea_db, redis_cache, .. } = inner;
-
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
     let permission = check_group_permission(&sea_db, &payload.group_id, &user_id).await?;
 
@@ -213,7 +225,10 @@ pub async fn create_share_link(
         expires_at: Set(payload.expires_at),
     };
 
-    new_share_link.insert(&sea_db).await.map_err(AppError::SeaORM)?;
+    new_share_link
+        .insert(&sea_db)
+        .await
+        .map_err(AppError::SeaORM)?;
 
     let share_link_with_group = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(id.clone()))
@@ -246,8 +261,11 @@ pub async fn update_share_link(
     Path(share_link_id): Path<String>,
     Json(payload): Json<UpdateShareLinkRequest>,
 ) -> Result<Json<ApiResponse<ShareLinkResponse>>, AppError> {
-    let InnerState { sea_db, redis_cache, .. } = inner;
-
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
     let existing = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(share_link_id.clone()))
@@ -322,8 +340,11 @@ pub async fn delete_share_link(
     State(inner): State<InnerState>,
     Path(share_link_id): Path<String>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
-    let InnerState { sea_db, redis_cache, .. } = inner;
-
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
     let existing = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(share_link_id.clone()))

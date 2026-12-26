@@ -1,16 +1,16 @@
 //! Common API utilities shared across versions
-//! 
+//!
 //! This module contains shared functionality that can be
 //! used across different API versions.
 
-pub mod middleware;
-pub mod responses;
-pub mod tracing;
-pub mod validation;
-pub mod utils;
 pub mod cache;
 pub mod limits;
 pub mod metrics;
+pub mod middleware;
+pub mod responses;
+pub mod tracing;
+pub mod utils;
+pub mod validation;
 
 use serde::{Deserialize, Serialize};
 use sqlx::prelude::FromRow;
@@ -33,7 +33,7 @@ impl<T> ApiResponse<T> {
             errors: None,
         }
     }
-    
+
     pub fn error(message: String) -> Self {
         Self {
             success: false,

@@ -1,5 +1,5 @@
-use crate::api::common::utils::timeout_query;
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::utils::timeout_query;
 use crate::errors::AppError;
 use crate::InnerState;
 use anyhow::Result;
@@ -63,17 +63,27 @@ pub async fn all_animes(
     let _start_time = std::time::Instant::now();
     let InnerState { db, .. } = inner;
 
-
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(25).clamp(1, 100);
     let offset = (page - 1) * limit;
 
     let redis_cache = &inner.redis_cache;
-    let cache_key = redis_cache.user_key(&user_id, &format!("v2_animes:{}:{}:{}", page,
-        limit,
-        params.search.clone().unwrap_or_default())).await;
+    let cache_key = redis_cache
+        .user_key(
+            &user_id,
+            &format!(
+                "v2_animes:{}:{}:{}",
+                page,
+                limit,
+                params.search.clone().unwrap_or_default()
+            ),
+        )
+        .await;
 
-    if let Ok(Some(cached_response)) = redis_cache.get_json::<PaginatedAnimesResponse>(&cache_key).await {
+    if let Ok(Some(cached_response)) = redis_cache
+        .get_json::<PaginatedAnimesResponse>(&cache_key)
+        .await
+    {
         return Ok(Json(cached_response));
     }
 
@@ -128,7 +138,7 @@ pub async fn all_animes(
 
     let query = builder.build_query_as::<UnifiedAnime>();
 
-   let animes: Vec<UnifiedAnime> = timeout_query(fetch_timeout, query.fetch_all(&db))
+    let animes: Vec<UnifiedAnime> = timeout_query(fetch_timeout, query.fetch_all(&db))
         .await
         .inspect_err(|e| tracing::error!("all_animes: Database error: {:?}", e))?;
 

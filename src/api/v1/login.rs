@@ -58,7 +58,6 @@ pub async fn login_user(
 
 #[tracing::instrument(name = "User logout", skip(cookies))]
 pub async fn logout_user(cookies: Cookies) -> Result<Json<Value>, AppError> {
-
     let mut cookie = Cookie::from("auth-token");
     cookie.set_same_site(SameSite::None);
     cookie.set_path("/");
@@ -71,7 +70,6 @@ pub async fn logout_user(cookies: Cookies) -> Result<Json<Value>, AppError> {
 
 #[tracing::instrument(name = "Generate JWT token", skip(username, user_id), fields(username = %username, user_id = %user_id))]
 pub fn generate_token(username: &str, user_id: &str) -> Result<String, AppError> {
-
     let key = std::env::var("PAS_TKN").map_err(|e| {
         tracing::error!("PAS_TKN environment variable not set: {:?}", e);
         AppError::Unexpected(anyhow::anyhow!(e).context("PAS_TKN env var not set"))

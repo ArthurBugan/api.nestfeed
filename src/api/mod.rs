@@ -1,5 +1,5 @@
 //! API module containing all versioned API endpoints
-//! 
+//!
 //! This module organizes API endpoints by version to support
 //! backward compatibility and gradual migration.
 

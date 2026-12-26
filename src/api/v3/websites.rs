@@ -1,10 +1,13 @@
-use anyhow::Result;
 use crate::api::common::middleware::AuthUser;
+use anyhow::Result;
 use axum::{
     extract::{Query, State},
     Json,
 };
-use sea_orm::{ColumnTrait, EntityTrait, FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait, sea_query::Expr};
+use sea_orm::{
+    sea_query::Expr, ColumnTrait, EntityTrait, FromQueryResult, JoinType, QueryFilter, QuerySelect,
+    RelationTrait,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -52,14 +55,21 @@ pub async fn all_websites_v3(
         ..
     } = inner;
 
-
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(25).clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let cache_key = redis_cache.user_key(&user_id, &format!("websites:{}:{}:{}", page,
-        limit,
-        params.search.clone().unwrap_or_default())).await;
+    let cache_key = redis_cache
+        .user_key(
+            &user_id,
+            &format!(
+                "websites:{}:{}:{}",
+                page,
+                limit,
+                params.search.clone().unwrap_or_default()
+            ),
+        )
+        .await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedResponse<WebsiteChannel>>(&cache_key)
@@ -77,7 +87,10 @@ pub async fn all_websites_v3(
         .column(channels::Column::UserId)
         .column(channels::Column::GroupId)
         .column(channels::Column::Name)
-        .expr_as(Expr::cust("COALESCE(channels.channel_id, '')"), "channel_id")
+        .expr_as(
+            Expr::cust("COALESCE(channels.channel_id, '')"),
+            "channel_id",
+        )
         .column(channels::Column::Thumbnail)
         .column(channels::Column::CreatedAt)
         .column(channels::Column::UpdatedAt)
@@ -105,7 +118,11 @@ pub async fn all_websites_v3(
     let total_count = websites.len() as i64;
     let start = offset as usize;
     let end = (start + limit as usize).min(websites.len());
-    let page_data = if start < websites.len() { websites[start..end].to_vec() } else { Vec::new() };
+    let page_data = if start < websites.len() {
+        websites[start..end].to_vec()
+    } else {
+        Vec::new()
+    };
 
     let total_pages = ((total_count as f64) / (limit as f64)).ceil() as u32;
     let has_next = page < total_pages;

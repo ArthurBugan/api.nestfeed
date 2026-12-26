@@ -54,18 +54,29 @@ impl EmailClient {
         params: HashMap<String, String>,
         template_id: i32,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        let contact = CreateContactRequest { list_ids: vec![2], email: recipient.to_string() };
+        let contact = CreateContactRequest {
+            list_ids: vec![2],
+            email: recipient.to_string(),
+        };
         self.post("/v3/contacts", &contact).await?;
 
         let to = HashMap::from([
             ("name".to_owned(), "No name".to_owned()),
             ("email".to_owned(), recipient.to_owned()),
         ]);
-        let email = SendEmailRequest { to: vec![to], template_id, params };
+        let email = SendEmailRequest {
+            to: vec![to],
+            template_id,
+            params,
+        };
         self.post("/v3/smtp/email", &email).await
     }
 
-    async fn post<T: Serialize>(&self, path: &str, body: &T) -> Result<reqwest::Response, reqwest::Error> {
+    async fn post<T: Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> Result<reqwest::Response, reqwest::Error> {
         self.http_client
             .post(format!("{}{}", self.base_url, path))
             .header("api-key", &self.authorization_token)
@@ -81,7 +92,8 @@ impl EmailClient {
 mod tests {
     #[test]
     fn debug_output_hides_the_api_key() {
-        let client = super::EmailClient::new("https://api.brevo.com".into(), "xkeysib-secret".into());
+        let client =
+            super::EmailClient::new("https://api.brevo.com".into(), "xkeysib-secret".into());
         let shown = format!("{:?}", client);
         assert!(!shown.contains("xkeysib-secret"), "{shown}");
     }

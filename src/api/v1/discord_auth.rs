@@ -1,11 +1,11 @@
+use crate::api::common::middleware::AuthUser;
+use crate::api::v1::oauth::oauth_http_client;
+use axum::http::HeaderMap;
 use axum::{
     extract::{Query, State},
     response::{IntoResponse, Redirect},
     Json,
 };
-use crate::api::common::middleware::AuthUser;
-use axum::http::HeaderMap;
-use crate::api::v1::oauth::oauth_http_client;
 use oauth2::{AuthorizationCode, TokenResponse};
 use serde::{Deserialize, Serialize};
 use tower_cookies::Cookies;
@@ -61,7 +61,10 @@ pub async fn discord_callback(
     crate::api::v1::oauth::verify_state(&cookies, query.state.as_deref())?;
 
     let InnerState {
-        db, oauth_clients, redis_cache, ..
+        db,
+        oauth_clients,
+        redis_cache,
+        ..
     } = inner;
 
     let token = oauth_clients
@@ -80,7 +83,8 @@ pub async fn discord_callback(
     let access_token = &token.access_token().secret();
     let refresh_token = token.refresh_token().map(|t| t.secret()).map_or("", |v| v);
 
-    let user_profile = fetch_user_profile(access_token, &OAuthProvider::Discord, &inner.http_client).await?;
+    let user_profile =
+        fetch_user_profile(access_token, &OAuthProvider::Discord, &inner.http_client).await?;
 
     let expires_at = crate::api::v1::auth::calculate_token_expiry(token.expires_in()).await;
 
@@ -92,7 +96,10 @@ pub async fn discord_callback(
     let original_email = user_profile.email.clone();
 
     let email = if auth_token.is_empty() {
-        tracing::info!("No auth-token found, using Discord profile email: {}", original_email);
+        tracing::info!(
+            "No auth-token found, using Discord profile email: {}",
+            original_email
+        );
         original_email.clone()
     } else {
         get_email_from_token(auth_token).await?
@@ -101,7 +108,10 @@ pub async fn discord_callback(
     let _user_id = match get_user_id_from_email(&db, &email).await {
         Ok(id) => id,
         Err(AppError::NotFound(_)) => {
-            tracing::info!("User not found for email {}. Creating user from Discord callback.", email);
+            tracing::info!(
+                "User not found for email {}. Creating user from Discord callback.",
+                email
+            );
             let new_user = User {
                 id: None,
                 email: email.clone(),
@@ -137,10 +147,7 @@ pub async fn discord_callback(
 
     let user_id = get_user_id_from_email(&db, &email).await?;
 
-    let token = generate_token(
-        &email,
-        &user_id,
-    )?;
+    let token = generate_token(&email, &user_id)?;
 
     let domain = std::env::var("GROUPIFY_HOST").map_err(|e| {
         tracing::error!("GROUPIFY_HOST environment variable not set: {:?}", e);
@@ -200,9 +207,7 @@ pub async fn check_discord_session(
     State(inner): State<InnerState>,
     AuthUser { email, .. }: AuthUser,
 ) -> Result<Json<ApiResponse<SocialLoginSessionStatus>>, AppError> {
-
     let InnerState { db, .. } = inner;
-
 
     let session: Option<Session> = sqlx::query_as::<_, Session>(
         "SELECT expires_at FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'discord'",
@@ -245,9 +250,7 @@ pub async fn disconnect_discord(
     State(inner): State<InnerState>,
     AuthUser { email, .. }: AuthUser,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
-
     let InnerState { db, .. } = inner;
-
 
     sqlx::query(
         "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'discord'",

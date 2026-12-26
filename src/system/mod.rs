@@ -8,8 +8,8 @@ use axum::{
     Router,
 };
 
-use crate::api::v1::auth::{google_callback, google_login};
 use crate::api::v1::apple_auth::{apple_callback, apple_login, apple_mobile_auth};
+use crate::api::v1::auth::{google_callback, google_login};
 use crate::api::v1::discord_auth::{discord_callback, discord_login};
 use crate::api::v3::payments::handle_dodo_subscription_webhook;
 
@@ -24,7 +24,6 @@ use crate::InnerState;
 /// Creates system routes
 #[tracing::instrument(name = "create_system_router", skip_all)]
 pub fn create_system_router(state: InnerState) -> Router<InnerState> {
-
     Router::new()
         .route("/health", get(health_check::health_check))
         // User management routes
@@ -40,22 +39,19 @@ pub fn create_system_router(state: InnerState) -> Router<InnerState> {
             post(change_password),
         )
         .route("/language", get(get_language))
-
         .route("/auth/google", get(google_login))
         .route("/auth/google_callback", get(google_callback))
-
         .route("/auth/discord", get(discord_login))
         .route("/auth/discord_callback", get(discord_callback))
-
         .route("/auth/apple", get(apple_login))
         .route("/auth/apple_callback", post(apple_callback))
         .route("/auth/apple/mobile", post(apple_mobile_auth))
-
         .route("/api/v3/blog", get(get_blog_posts))
         .route("/api/v3/blog/{slug}", get(get_blog_post_by_slug))
-        
         // Dodo webhook routes
-        .route("/api/v3/callbacks/dodo", post(handle_dodo_subscription_webhook))
-
+        .route(
+            "/api/v3/callbacks/dodo",
+            post(handle_dodo_subscription_webhook),
+        )
         .with_state(state)
 }

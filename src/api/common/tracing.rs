@@ -114,7 +114,10 @@ fn redacted_headers(headers: &HeaderMap) -> HashMap<String, String> {
             if secret {
                 Some((name.to_string(), "[REDACTED]".to_string()))
             } else {
-                value.to_str().ok().map(|v| (name.to_string(), v.to_string()))
+                value
+                    .to_str()
+                    .ok()
+                    .map(|v| (name.to_string(), v.to_string()))
             }
         })
         .collect()
@@ -213,7 +216,10 @@ mod tests {
     #[test]
     fn credentials_are_redacted() {
         let mut h = HeaderMap::new();
-        h.insert("set-cookie", HeaderValue::from_static("auth-token=secret.jwt"));
+        h.insert(
+            "set-cookie",
+            HeaderValue::from_static("auth-token=secret.jwt"),
+        );
         h.insert("authorization", HeaderValue::from_static("Bearer secret"));
         h.insert("api-key", HeaderValue::from_static("xkeysib-123"));
         h.insert("content-type", HeaderValue::from_static("application/json"));

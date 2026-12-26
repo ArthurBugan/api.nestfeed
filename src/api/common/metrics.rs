@@ -7,13 +7,13 @@
 
 use axum::body::Body;
 use axum::extract::MatchedPath;
-use axum::http::{Request, header};
+use axum::http::{header, Request};
 use axum::middleware::Next;
 use axum::response::Response;
-use std::sync::LazyLock;
 use opentelemetry::global;
 use opentelemetry::metrics::{Counter, Histogram, UpDownCounter};
 use opentelemetry::KeyValue;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 static REQUESTS_TOTAL: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -113,12 +113,12 @@ pub async fn http_metrics(request: Request<Body>, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, body::Body, routing::get};
+    use axum::{body::Body, routing::get, Router};
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
     use std::time::Duration;
     use tower::ServiceExt;
 
-        fn metric_total(
+    fn metric_total(
         scope_metrics: &[&opentelemetry_sdk::metrics::data::ScopeMetrics],
         name: &str,
     ) -> u64 {
@@ -170,10 +170,7 @@ mod tests {
         provider.force_flush().unwrap();
 
         let finished = exporter.get_finished_metrics().unwrap();
-        let scope_metrics: Vec<_> = finished
-            .iter()
-            .flat_map(|rm| rm.scope_metrics())
-            .collect();
+        let scope_metrics: Vec<_> = finished.iter().flat_map(|rm| rm.scope_metrics()).collect();
 
         assert_eq!(metric_total(&scope_metrics, "http.server.requests"), 1);
         assert!(scope_metrics

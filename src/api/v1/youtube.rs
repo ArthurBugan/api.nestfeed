@@ -1,11 +1,9 @@
-use axum::{extract::State, Json};
 use crate::api::common::middleware::AuthUser;
+use axum::{extract::State, Json};
 use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 
-use crate::{
-    api::v1::auth::renew_token, errors::AppError, InnerState
-};
+use crate::{api::v1::auth::renew_token, errors::AppError, InnerState};
 
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -90,7 +88,6 @@ pub async fn sync_channels_from_youtube(
         ..
     } = &inner;
 
-
     let bearer = sqlx::query(
         "SELECT * FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) and provider = 'google'",
     )
@@ -127,7 +124,6 @@ pub async fn sync_channels_from_youtube(
     let mut next_page_token = None;
 
     loop {
-        
         let mut url = "https://www.googleapis.com/youtube/v3/subscriptions?mine=true&maxResults=50&part=snippet,contentDetails".to_string();
 
         if let Some(token) = &next_page_token {
@@ -145,8 +141,14 @@ pub async fn sync_channels_from_youtube(
             })?;
 
         if !channels_req.status().is_success() {
-            tracing::error!("YouTube API error: {:?}, body: {:?}", channels_req.status(), channels_req.text().await);
-            return Err(AppError::Validation(String::from("Could not get the channels list")));
+            tracing::error!(
+                "YouTube API error: {:?}, body: {:?}",
+                channels_req.status(),
+                channels_req.text().await
+            );
+            return Err(AppError::Validation(String::from(
+                "Could not get the channels list",
+            )));
         }
 
         let youtube_channel: CompleteYoutubeChannel = channels_req.json().await.map_err(|err| {
@@ -165,26 +167,22 @@ pub async fn sync_channels_from_youtube(
 
     let simplified_channels: Vec<YoutubeChannel> = all_items
         .into_iter()
-        .map(|item| {
-            
-            YoutubeChannel {
-                id: Some(item.id.clone()),
-                name: item.snippet.title.clone(),
-                thumbnail: item.snippet.thumbnails.default.url.clone(),
-                channel_id: item.snippet.resource_id.channel_id.clone(),
-                created_at: Some(Local::now().naive_utc()),
-                updated_at: Some(Local::now().naive_utc()),
-                url: format!(
-                    "{}{}",
-                    "@",
-                    item.snippet.resource_id.channel_id.trim()
-                ),
-                new_content: item.content_details.new_item_count > 0,
-            }
+        .map(|item| YoutubeChannel {
+            id: Some(item.id.clone()),
+            name: item.snippet.title.clone(),
+            thumbnail: item.snippet.thumbnails.default.url.clone(),
+            channel_id: item.snippet.resource_id.channel_id.clone(),
+            created_at: Some(Local::now().naive_utc()),
+            updated_at: Some(Local::now().naive_utc()),
+            url: format!("{}{}", "@", item.snippet.resource_id.channel_id.trim()),
+            new_content: item.content_details.new_item_count > 0,
         })
         .collect();
 
-    tracing::info!("Converted {} channels to simplified format", simplified_channels.len());
+    tracing::info!(
+        "Converted {} channels to simplified format",
+        simplified_channels.len()
+    );
 
     let _ = replace_youtube_channels(&inner, &user_id, &simplified_channels).await?;
 

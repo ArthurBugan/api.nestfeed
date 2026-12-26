@@ -1,5 +1,5 @@
-use anyhow::Result;
 use crate::api::common::middleware::AuthUser;
+use anyhow::Result;
 use axum::{extract::State, Json};
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     api::{
         common::ApiResponse,
-        v3::entities::{
-            subscription_plans, subscription_plans_users, users,
-        },
+        v3::entities::{subscription_plans, subscription_plans_users, users},
     },
     errors::AppError,
     InnerState,

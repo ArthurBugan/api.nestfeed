@@ -105,16 +105,33 @@ fn parse_link(raw_line: &str) -> ParsedLink {
     if raw.is_empty() {
         return ParsedLink::Invalid("Empty line".into());
     }
-    if raw.starts_with('@') && raw.len() >= 4 && raw[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
+    if raw.starts_with('@')
+        && raw.len() >= 4
+        && raw[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
         return ParsedLink::Handle(raw[1..].to_string());
     }
-    let with_scheme = if raw.contains("://") { raw.to_string() } else { format!("https://{raw}") };
+    let with_scheme = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
     let Ok(url) = url::Url::parse(&with_scheme) else {
         return ParsedLink::Invalid("Not a YouTube URL or @handle".into());
     };
 
     let host = url.host_str().unwrap_or("").to_lowercase();
-    if !["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com"].contains(&host.as_str()) {
+    if ![
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtu.be",
+        "music.youtube.com",
+    ]
+    .contains(&host.as_str())
+    {
         return ParsedLink::Invalid("Not a YouTube URL".into());
     }
 
@@ -155,7 +172,11 @@ fn parse_link(raw_line: &str) -> ParsedLink {
 /* ------------------------------------------------------------------ */
 
 fn find_page_channel_id(html: &str) -> Option<String> {
-    for needle in ["\"externalId\":\"", "channel_id=", "itemprop=\"channelId\" content=\""] {
+    for needle in [
+        "\"externalId\":\"",
+        "channel_id=",
+        "itemprop=\"channelId\" content=\"",
+    ] {
         if let Some(i) = html.find(needle) {
             let rest = &html[i + needle.len()..];
             let end = rest.find(['"', '<', '&', ' ']).unwrap_or(0);
@@ -177,12 +198,19 @@ fn find_meta_og(html: &str, property: &str) -> Option<String> {
 }
 
 fn unescape_html(s: &str) -> String {
-    s.replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">")
+    s.replace("&amp;", "&")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
 }
 
 /// Parse YouTube count text such as `3.53M subscribers` / `1,234 videos`.
 fn parse_count_text(text: &str) -> Option<i64> {
-    let num_part: String = text.chars().take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.').collect();
+    let num_part: String = text
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.')
+        .collect();
     let num_part = num_part.replace(',', "");
     if num_part.is_empty() {
         return None;
@@ -196,7 +224,10 @@ fn parse_count_text(text: &str) -> Option<i64> {
     } else {
         1
     };
-    num_part.parse::<f64>().ok().map(|v| (v * mult as f64) as i64)
+    num_part
+        .parse::<f64>()
+        .ok()
+        .map(|v| (v * mult as f64) as i64)
 }
 
 /// Extract the human label following a `"simpleText":"…"` occurrence after `after_key`.
@@ -249,7 +280,9 @@ fn draft_from_html(html: &str, channel_id: String) -> Option<DraftChannel> {
 fn extract_channel_identifier(url: &str) -> Option<String> {
     let idx = url.find("/channel/")?;
     let rest = &url[idx + 9..];
-    let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').unwrap_or(rest.len());
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .unwrap_or(rest.len());
     Some(rest[..end].to_string()).filter(|s| s.starts_with("UC") && s.len() >= 22)
 }
 
@@ -281,8 +314,15 @@ async fn finish_channel(client: &Client, channel_id: String) -> Result<DraftChan
 
 async fn resolve_video(client: &Client, video_id: &str) -> Result<DraftChannel, String> {
     // oEmbed gives the trusted channel identity even on watch pages.
-    let url = format!("https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2F{video_id}&format=json");
-    let res = client.get(&url).header("accept-language", "en").send().await.map_err(|e| format!("network: {e}"))?;
+    let url = format!(
+        "https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2F{video_id}&format=json"
+    );
+    let res = client
+        .get(&url)
+        .header("accept-language", "en")
+        .send()
+        .await
+        .map_err(|e| format!("network: {e}"))?;
     if !res.status().is_success() {
         return Err(format!("video oEmbed returned {}", res.status()));
     }
@@ -402,7 +442,9 @@ struct YtPlaylistMetaSnippet {
 /// Expired tokens are renewed first — renewal failures fall through to
 /// "not synced" semantics on the caller.
 async fn user_google_token(inner: &InnerState, email: &str) -> Option<String> {
-    let InnerState { db, oauth_clients, .. } = inner;
+    let InnerState {
+        db, oauth_clients, ..
+    } = inner;
     let query = "SELECT * FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) and provider = 'google'";
 
     match sqlx::query(query).bind(email).fetch_one(db).await {
@@ -452,7 +494,12 @@ async fn resolve_playlist(
             url.push_str("&pageToken=");
             url.push_str(t);
         }
-        let res = client.get(&url).bearer_auth(token).send().await.map_err(|e| format!("network: {e}"))?;
+        let res = client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("network: {e}"))?;
         if !res.status().is_success() {
             let status = res.status();
             let _ = res.text().await;
@@ -463,7 +510,10 @@ async fn resolve_playlist(
             };
             return Err(format!("{msg} ({status})"));
         }
-        let json: YtPlaylistItems = res.json().await.map_err(|e| format!("playlist json: {e}"))?;
+        let json: YtPlaylistItems = res
+            .json()
+            .await
+            .map_err(|e| format!("playlist json: {e}"))?;
         for item in json.items {
             let owner = item
                 .snippet
@@ -492,11 +542,19 @@ async fn resolve_playlist(
             "https://www.googleapis.com/youtube/v3/channels?part=snippet&id={}&maxResults=50",
             chunk.join(",")
         );
-        let res = client.get(&url).bearer_auth(token).send().await.map_err(|e| format!("network: {e}"))?;
+        let res = client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("network: {e}"))?;
         if !res.status().is_success() {
             return Err(format!("channel lookup failed ({})", res.status()));
         }
-        let json: YtChannelList = res.json().await.map_err(|e| format!("channels json: {e}"))?;
+        let json: YtChannelList = res
+            .json()
+            .await
+            .map_err(|e| format!("channels json: {e}"))?;
         for item in json.items {
             let (name, thumbnail) = match &item.snippet {
                 Some(s) => (
@@ -556,12 +614,13 @@ enum Resolved {
 }
 
 /// Resolve one pasted line — pure per-line logic, safe to run concurrently.
-async fn resolve_link(
-    client: &Client,
-    google_token: Option<&String>,
-    raw_line: &str,
-) -> Resolved {
-    let fail = |error: String| Resolved::Failed(ResolveError { raw: raw_line.to_string(), error });
+async fn resolve_link(client: &Client, google_token: Option<&String>, raw_line: &str) -> Resolved {
+    let fail = |error: String| {
+        Resolved::Failed(ResolveError {
+            raw: raw_line.to_string(),
+            error,
+        })
+    };
     match parse_link(raw_line) {
         ParsedLink::ChannelId(id) => match finish_channel(client, id).await {
             Ok(d) => Resolved::Channel(d),
@@ -611,9 +670,10 @@ pub async fn resolve(
     State(inner): State<InnerState>,
     Json(req): Json<ResolveRequest>,
 ) -> Result<Json<ResolveResponse>, AppError> {
-
     if req.links.len() > 50 {
-        return Err(AppError::Validation("Resolve at most 50 links per request".into()));
+        return Err(AppError::Validation(
+            "Resolve at most 50 links per request".into(),
+        ));
     }
 
     // Shared client from app state — pooled connections, browser UA.
@@ -638,7 +698,12 @@ pub async fn resolve(
         .map(|(idx, raw)| {
             let client = client.clone();
             let google_token = google_token.clone();
-            async move { (idx, resolve_link(&client, google_token.as_ref(), &raw).await) }
+            async move {
+                (
+                    idx,
+                    resolve_link(&client, google_token.as_ref(), &raw).await,
+                )
+            }
         })
         .buffer_unordered(RESOLVE_CONCURRENCY)
         .collect()
@@ -654,7 +719,10 @@ pub async fn resolve(
     for (_, resolved) in ordered {
         match resolved {
             Resolved::Channel(d) => channels.push(d),
-            Resolved::Playlist { channels: mut playlist_channels, playlist } => {
+            Resolved::Playlist {
+                channels: mut playlist_channels,
+                playlist,
+            } => {
                 playlists.push(playlist);
                 channels.append(&mut playlist_channels);
             }
@@ -668,6 +736,10 @@ pub async fn resolve(
 
     Ok(Json(ResolveResponse {
         success: true,
-        data: ResolvePayload { channels, errors, playlists },
+        data: ResolvePayload {
+            channels,
+            errors,
+            playlists,
+        },
     }))
 }

@@ -16,15 +16,17 @@ use crate::email::EmailClient;
 
 use crate::db::init_db;
 
-use crate::system::create_system_router;
-use crate::api::common::tracing::{make_custom_span, on_custom_request, on_custom_response, on_custom_failure};
 use crate::api::common::metrics::http_metrics;
+use crate::api::common::tracing::{
+    make_custom_span, on_custom_failure, on_custom_request, on_custom_response,
+};
+use crate::system::create_system_router;
 
 use anyhow::Result;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::HeaderName;
-use axum::Router;
 use axum::http::Method;
+use axum::Router;
 use sea_orm::{DatabaseConnection, SqlxPostgresConnector};
 use sqlx::PgPool;
 use std::error::Error;
@@ -37,17 +39,20 @@ use tracing::Level;
 
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tracing_otel_extra::{
-    get_resource, init_env_filter, init_logger_provider, init_meter_provider, init_tracing_subscriber
+    get_resource, init_env_filter, init_logger_provider, init_meter_provider,
+    init_tracing_subscriber,
 };
 
+use crate::api::common::cache::RedisCache;
+use deadpool_redis::{Config as RedisConfig, Runtime};
 use opentelemetry::global;
 use opentelemetry::KeyValue;
 use opentelemetry_otlp::SpanExporter;
 use opentelemetry_sdk::trace::{RandomIdGenerator, Sampler, SdkTracerProvider};
-use deadpool_redis::{Config as RedisConfig, Runtime};
-use crate::api::common::cache::RedisCache;
 
-use crate::api::v1::oauth::{build_google_oauth_client, build_discord_oauth_client, build_apple_oauth_client, OAuthClients};
+use crate::api::v1::oauth::{
+    build_apple_oauth_client, build_discord_oauth_client, build_google_oauth_client, OAuthClients,
+};
 
 #[derive(Clone, Debug)]
 struct InnerState {
@@ -63,7 +68,9 @@ struct InnerState {
 }
 
 fn otlp_env_var(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn traces_endpoint_from_env() -> Option<String> {
@@ -107,8 +114,6 @@ fn traces_protocol_from_env() -> String {
         .to_ascii_lowercase()
 }
 
-
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     dotenvy::dotenv().ok();
@@ -147,13 +152,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         builder.build()?
     };
     tracing::info!(
-        endpoint = span_exporter_endpoint.as_deref().unwrap_or("default (localhost:4317)"),
+        endpoint = span_exporter_endpoint
+            .as_deref()
+            .unwrap_or("default (localhost:4317)"),
         protocol = span_exporter_protocol.as_str(),
         "OTLP span exporter initialized"
     );
 
     let tracer_provider = SdkTracerProvider::builder()
-        .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(1.0))))
+        .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
+            1.0,
+        ))))
         .with_id_generator(RandomIdGenerator::default())
         .with_resource(resource.clone())
         .with_batch_exporter(span_exporter)
@@ -198,10 +207,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     tracing::info!("Starting Groupify API server");
 
-    let email_client = EmailClient::new(
-        std::env::var("EMAIL_BASE_URL")?,
-        std::env::var("EMAIL")?,
-    );
+    let email_client = EmailClient::new(std::env::var("EMAIL_BASE_URL")?, std::env::var("EMAIL")?);
 
     let db = init_db().await?;
     // SeaORM runs on the same pool, so the app holds one set of connections.
@@ -247,9 +253,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         redis_cache,
     };
 
-   let origins = [
-        "chrome-extension://dmdgaegnpjnnkcbdngfgkhlehlccbija".parse().unwrap(),
-        "chrome-extension://jbifilepodgklfkblilibnbbbncjphde".parse().unwrap(),
+    let origins = [
+        "chrome-extension://dmdgaegnpjnnkcbdngfgkhlehlccbija"
+            .parse()
+            .unwrap(),
+        "chrome-extension://jbifilepodgklfkblilibnbbbncjphde"
+            .parse()
+            .unwrap(),
         "https://localhost".parse().unwrap(),
         "http://localhost".parse().unwrap(),
         "http://localhost:3000".parse().unwrap(),
@@ -269,7 +279,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Method::DELETE,
             Method::PATCH,
         ])
-        .allow_headers([CONTENT_TYPE, HeaderName::from_static("x-correlation-id"), HeaderName::from_static("x-request-id")])
+        .allow_headers([
+            CONTENT_TYPE,
+            HeaderName::from_static("x-correlation-id"),
+            HeaderName::from_static("x-request-id"),
+        ])
         .allow_origin(origins)
         .allow_credentials(true)
         // Let browsers reuse a preflight answer for 2 hours (Chrome's cap)
@@ -327,10 +341,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::traces_endpoint_from_env;
-    use std::sync::Mutex;
     use opentelemetry::global;
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
+    use std::sync::Mutex;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::Registry;
 
@@ -363,7 +377,10 @@ mod tests {
     fn traces_endpoint_appends_v1_traces_for_http_without_signal_path() {
         let _g = ENV_LOCK.lock().unwrap();
         clear_otel_env();
-        set_env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://collector.example.com:4318");
+        set_env(
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "https://collector.example.com:4318",
+        );
         set_env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf");
         assert_eq!(
             traces_endpoint_from_env().as_deref(),
@@ -391,7 +408,10 @@ mod tests {
     fn traces_endpoint_is_bare_for_grpc() {
         let _g = ENV_LOCK.lock().unwrap();
         clear_otel_env();
-        set_env("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example.com:4317");
+        set_env(
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "https://collector.example.com:4317",
+        );
         assert_eq!(
             traces_endpoint_from_env().as_deref(),
             Some("https://collector.example.com:4317")
@@ -403,7 +423,10 @@ mod tests {
     fn traces_endpoint_remapped_from_metrics_endpoint() {
         let _g = ENV_LOCK.lock().unwrap();
         clear_otel_env();
-        set_env("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "https://collector.example.com:4318/v1/metrics");
+        set_env(
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            "https://collector.example.com:4318/v1/metrics",
+        );
         set_env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf");
         assert_eq!(
             traces_endpoint_from_env().as_deref(),

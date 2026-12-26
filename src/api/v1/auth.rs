@@ -1,10 +1,10 @@
+use crate::api::common::middleware::AuthUser;
+use axum::http::HeaderMap;
 use axum::{
     extract::{Query, State},
     response::{IntoResponse, Redirect},
     Json,
 };
-use crate::api::common::middleware::AuthUser;
-use axum::http::HeaderMap;
 use chrono::{Duration, Utc};
 
 use crate::api::v1::oauth::{oauth_http_client, BasicClient};
@@ -15,12 +15,15 @@ use sqlx::{PgPool, Row};
 use tower_cookies::Cookies;
 
 use crate::{
-    api::{common::{utils::setup_auth_cookie, ApiResponse}, v1::{
-        discord_auth::SocialLoginSessionStatus, login::generate_token, oauth::{
-            fetch_user_profile, update_user_session, AuthRequest, OAuthProvider,
-            Session,
-        }, user::{create_user, get_email_from_token, get_user_id_from_email, User}
-    }},
+    api::{
+        common::{utils::setup_auth_cookie, ApiResponse},
+        v1::{
+            discord_auth::SocialLoginSessionStatus,
+            login::generate_token,
+            oauth::{fetch_user_profile, update_user_session, AuthRequest, OAuthProvider, Session},
+            user::{create_user, get_email_from_token, get_user_id_from_email, User},
+        },
+    },
     errors::AppError,
     InnerState,
 };
@@ -81,13 +84,20 @@ pub async fn google_callback(
         .map(|c| c.value().to_string())
         .unwrap_or_default();
 
-    let profile =
-        fetch_user_profile(token.access_token().secret(), &OAuthProvider::Google, &http_client).await?;
+    let profile = fetch_user_profile(
+        token.access_token().secret(),
+        &OAuthProvider::Google,
+        &http_client,
+    )
+    .await?;
 
     let original_email = profile.email.clone();
 
     let email = if auth_token.is_empty() {
-        tracing::info!("No auth-token found, using Google profile email: {}", original_email);
+        tracing::info!(
+            "No auth-token found, using Google profile email: {}",
+            original_email
+        );
         original_email.clone()
     } else {
         tracing::info!("Auth-token found, using token to get email");
@@ -104,7 +114,10 @@ pub async fn google_callback(
     let user_id = match get_user_id_from_email(&db, &email).await {
         Ok(id) => id,
         Err(AppError::NotFound(_)) => {
-            tracing::info!("User not found for email {}. Creating user from Google callback.", email);
+            tracing::info!(
+                "User not found for email {}. Creating user from Google callback.",
+                email
+            );
             let new_user = User {
                 id: None,
                 email: email.clone(),
@@ -142,7 +155,7 @@ pub async fn google_callback(
     let user_id = get_user_id_from_email(&db, &email).await?;
     redis_cache.invalidate_user(&user_id).await;
 
-        // Check if we're in development mode
+    // Check if we're in development mode
     let is_development = std::env::var("ENVIRONMENT")
         .unwrap_or_else(|_| "production".to_string())
         .to_lowercase()
@@ -175,12 +188,11 @@ pub async fn google_callback(
 pub async fn calculate_token_expiry(
     expires_in: Option<std::time::Duration>,
 ) -> chrono::NaiveDateTime {
-
     match expires_in {
         Some(secs) => {
             let duration = Duration::seconds(secs.as_secs().try_into().unwrap_or(0));
             // Naive UTC: update_user_session stores it with `.and_utc()`.
-            
+
             Utc::now().naive_utc() + duration
         }
         None => {
@@ -197,7 +209,6 @@ pub async fn renew_token(
     oauth_client: BasicClient,
     email: String,
 ) -> Result<(), AppError> {
-
     let refresh_token = fetch_refresh_token(&db, &email).await?;
 
     let token = oauth_client
@@ -234,7 +245,6 @@ pub async fn renew_token(
 
 #[tracing::instrument(name = "Fetch refresh token", skip(db), fields(email = %email))]
 async fn fetch_refresh_token(db: &sqlx::PgPool, email: &str) -> Result<RefreshToken, AppError> {
-
     // Scoped to Google: users who also signed in with Discord or Apple have
     // more than one session row, and an unscoped fetch_one could return the
     // wrong provider's (or an empty) refresh token.
@@ -263,9 +273,7 @@ pub async fn check_google_session(
     State(inner): State<InnerState>,
     AuthUser { email, .. }: AuthUser,
 ) -> Result<Json<ApiResponse<SocialLoginSessionStatus>>, AppError> {
-
     let InnerState { db, .. } = inner;
-
 
     let session: Option<Session> = sqlx::query_as::<_, Session>(
         "SELECT expires_at FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'google'",
@@ -300,9 +308,7 @@ pub async fn disconnect_google(
     State(inner): State<InnerState>,
     AuthUser { email, .. }: AuthUser,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
-
     let InnerState { db, .. } = inner;
-
 
     sqlx::query(
         "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'google'",
@@ -336,9 +342,7 @@ pub async fn google_login(
 }
 
 #[tracing::instrument(name = "Get user email from token")]
-pub async fn me(
-    AuthUser { email, .. }: AuthUser,
-) -> Result<Json<Value>, AppError> {
+pub async fn me(AuthUser { email, .. }: AuthUser) -> Result<Json<Value>, AppError> {
     Ok(Json(json!({ "email": email })))
 }
 
@@ -355,7 +359,10 @@ mod token_expiry_tests {
             .await
             .and_utc();
         let ahead = (expiry - Utc::now()).num_seconds();
-        assert!((3590..=3600).contains(&ahead), "expiry {ahead}s ahead, expected ~3600");
+        assert!(
+            (3590..=3600).contains(&ahead),
+            "expiry {ahead}s ahead, expected ~3600"
+        );
         assert!(expiry > Utc::now(), "a fresh token must not look expired");
     }
 

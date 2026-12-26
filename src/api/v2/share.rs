@@ -1,21 +1,19 @@
+use crate::api::common::middleware::AuthUser;
 use axum::{
     extract::{Path, State},
     Json,
 };
-use crate::api::common::middleware::AuthUser;
 use chrono::{Duration, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use uuid::{Uuid};
+use uuid::Uuid;
 
-use crate::api::{common::cache::RedisCache, v2::channels::all_channels_by_group_id};
+use crate::api::common::limits::enforce_group_sharing_allowed;
 use crate::api::v2::groups::Group;
-use crate::api::{
-    common::ApiResponse, v2::channels::ChannelWithGroup,
-};
+use crate::api::{common::cache::RedisCache, v2::channels::all_channels_by_group_id};
+use crate::api::{common::ApiResponse, v2::channels::ChannelWithGroup};
 use crate::{errors::AppError, InnerState};
 use futures::future::BoxFuture;
-use crate::api::common::limits::enforce_group_sharing_allowed;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,7 +60,6 @@ pub async fn generate_share_link(
 ) -> Result<Json<ApiResponse<GenerateShareLinkResponse>>, AppError> {
     let InnerState { db, .. } = inner;
 
-
     let is_owner_or_admin = match sqlx::query_scalar::<_, bool>(
         r#"
         SELECT EXISTS(
@@ -75,7 +72,8 @@ pub async fn generate_share_link(
     .bind(&payload.group_id)
     .bind(&user_id)
     .fetch_one(&db)
-    .await {
+    .await
+    {
         Ok(exists) => exists,
         Err(e) => {
             tracing::error!("Failed to check group ownership or admin role: {:?}", e);
@@ -149,7 +147,6 @@ pub async fn get_share_link(
 ) -> Json<ApiResponse<ConsumedShareLinkResponse>> {
     let InnerState { db, .. } = inner.clone();
 
-
     // 1. Find the share link in the database
     let share_link = match sqlx::query_as::<_, ShareLink>(
         r#"
@@ -190,17 +187,17 @@ pub async fn get_share_link(
         .bind(&share_link.group_id)
         .fetch_one(&db)
         .await
-        {
-            Ok(group) => group,
-            Err(e) => {
-                tracing::error!(
-                    "get_share_link: Database error while fetching group {}: {:?}",
-                    share_link.group_id,
-                    e
-                );
-                return Json(ApiResponse::error(format!("Database error: {}", e)));
-            }
-        };
+    {
+        Ok(group) => group,
+        Err(e) => {
+            tracing::error!(
+                "get_share_link: Database error while fetching group {}: {:?}",
+                share_link.group_id,
+                e
+            );
+            return Json(ApiResponse::error(format!("Database error: {}", e)));
+        }
+    };
 
     // 4. Retrieve all channels for the original group
     let original_channels = match all_channels_by_group_id(
@@ -274,10 +271,10 @@ fn copy_group_recursive(
     let original_group = original_group.clone();
     let redis_cache = redis_cache.clone();
     Box::pin(async move {
-    let new_group_id = Uuid::new_v4().to_string();
-    let new_group_name = format!("Copy of {}", original_group.name);
+        let new_group_id = Uuid::new_v4().to_string();
+        let new_group_name = format!("Copy of {}", original_group.name);
 
-    let new_group = sqlx::query_as::<_, Group>(
+        let new_group = sqlx::query_as::<_, Group>(
         r#"
         INSERT INTO groups (id, name, icon, user_id, description, category, parent_id, nesting_level, display_order)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -300,7 +297,7 @@ fn copy_group_recursive(
         AppError::Database(anyhow::Error::from(e).context("Failed to copy group"))
     })?;
 
-    let original_channels_for_copy = sqlx::query_as::<_, ChannelWithGroup>(
+        let original_channels_for_copy = sqlx::query_as::<_, ChannelWithGroup>(
         "SELECT c.*, g.name as group_name, g.icon as group_icon FROM channels c INNER JOIN users u ON u.id = c.user_id LEFT JOIN groups g ON g.id = c.group_id WHERE u.id = $1 AND c.group_id = $2 ORDER BY c.created_at DESC"
     )
     .bind(&user_id)
@@ -312,34 +309,50 @@ fn copy_group_recursive(
         AppError::Database(anyhow::Error::from(e).context("Failed to copy channels"))
     })?;
 
-    // Copy channels for this new group
-            if let Err(e) = copy_channels_for_group(&db, new_group.id.clone().unwrap_or_default(), original_channels_for_copy, user_id.clone()).await {
-        tracing::error!("Failed to copy channels for new group recursively: {}", e);
-        return Err(AppError::Database(anyhow::Error::from(e).context("Failed to copy channels")));
-    }
+        // Copy channels for this new group
+        if let Err(e) = copy_channels_for_group(
+            &db,
+            new_group.id.clone().unwrap_or_default(),
+            original_channels_for_copy,
+            user_id.clone(),
+        )
+        .await
+        {
+            tracing::error!("Failed to copy channels for new group recursively: {}", e);
+            return Err(AppError::Database(
+                anyhow::Error::from(e).context("Failed to copy channels"),
+            ));
+        }
 
-    // Invalidate Redis cache for groups
-    redis_cache.invalidate_user(&user_id).await;
+        // Invalidate Redis cache for groups
+        redis_cache.invalidate_user(&user_id).await;
 
-    // Recursively copy child groups
-    let child_groups = sqlx::query_as::<_, Group>(
-        r#"SELECT * FROM groups WHERE parent_id = $1 AND user_id = $2"#
-    )
-    .bind(&original_group.id)
-    .bind(&user_id)
-    .fetch_all(&db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to fetch child groups recursively: {:?}", e);
-        AppError::Database(anyhow::Error::from(e).context("Failed to copy child groups"))
-    })?;
+        // Recursively copy child groups
+        let child_groups = sqlx::query_as::<_, Group>(
+            r#"SELECT * FROM groups WHERE parent_id = $1 AND user_id = $2"#,
+        )
+        .bind(&original_group.id)
+        .bind(&user_id)
+        .fetch_all(&db)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to fetch child groups recursively: {:?}", e);
+            AppError::Database(anyhow::Error::from(e).context("Failed to copy child groups"))
+        })?;
 
-    for child_group in child_groups {
-        copy_group_recursive(&db, &redis_cache, &child_group, new_group.id.clone(), user_id.clone()).await?;
-    }
+        for child_group in child_groups {
+            copy_group_recursive(
+                &db,
+                &redis_cache,
+                &child_group,
+                new_group.id.clone(),
+                user_id.clone(),
+            )
+            .await?;
+        }
 
-    Ok(new_group)
-})
+        Ok(new_group)
+    })
 }
 
 #[tracing::instrument(name = "Consume share link", skip(inner))]
@@ -349,7 +362,6 @@ pub async fn consume_share_link(
     Path((link_type, link_code)): Path<(String, String)>,
 ) -> Json<ApiResponse<ConsumedShareLinkResponse>> {
     let InnerState { db, .. } = inner.clone();
-
 
     // 1. Find the share link in the database
     let share_link = match sqlx::query_as::<_, ShareLink>(
@@ -422,7 +434,9 @@ pub async fn consume_share_link(
                 &original_group,
                 None, // Top-level group has no new_parent_id
                 user_id.clone(),
-            ).await {
+            )
+            .await
+            {
                 Ok(group) => group,
                 Err(e) => {
                     tracing::error!("Failed to copy group recursively: {:?}", e);

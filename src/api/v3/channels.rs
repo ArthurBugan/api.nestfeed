@@ -1,17 +1,17 @@
-use anyhow::Result;
 use crate::api::common::middleware::AuthUser;
+use anyhow::Result;
 use axum::{
     extract::{Path, State},
     Json,
 };
 use std::collections::HashSet;
 
-use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, 
-    Iterable, QueryFilter, QuerySelect, RelationTrait, Set, TransactionTrait, JoinType
-};
-use sea_orm::sea_query::Expr;
 use crate::api::common::limits::enforce_channel_addition_limit;
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, Iterable, JoinType, QueryFilter, QuerySelect,
+    RelationTrait, Set, TransactionTrait,
+};
 
 use crate::{
     api::{
@@ -44,7 +44,6 @@ pub async fn patch_channels_batch(
         ..
     } = inner;
 
-
     let incoming_ids: Vec<String> = payload.channels.iter().map(|c| c.id.clone()).collect();
 
     check_group_channel_permission(&sea_db, &group_id, &user_id).await?;
@@ -61,7 +60,13 @@ pub async fn patch_channels_batch(
         check_group_channel_permission(&sea_db, destination, &user_id).await?;
     }
 
-    enforce_channel_addition_limit(&db.clone(), &user_id, &group_id, payload.channels.len() as i64).await?;
+    enforce_channel_addition_limit(
+        &db.clone(),
+        &user_id,
+        &group_id,
+        payload.channels.len() as i64,
+    )
+    .await?;
 
     // Start transaction for atomic operations
     let txn = sea_db.begin().await.map_err(AppError::SeaORM)?;
@@ -94,11 +99,20 @@ pub async fn patch_channels_batch(
     // But we do it all within the transaction for atomicity
     for req in existing_channels_to_update {
         let cleaned_url = req.url.map(|u| u.replace("@", ""));
-        
+
         channels::Entity::update_many()
-            .col_expr(channels::Column::Name, Expr::value(req.name.unwrap_or_default()))
-            .col_expr(channels::Column::Thumbnail, Expr::value(req.thumbnail.unwrap_or_default()))
-            .col_expr(channels::Column::NewContent, Expr::value(Some(req.new_content.unwrap_or(false))))
+            .col_expr(
+                channels::Column::Name,
+                Expr::value(req.name.unwrap_or_default()),
+            )
+            .col_expr(
+                channels::Column::Thumbnail,
+                Expr::value(req.thumbnail.unwrap_or_default()),
+            )
+            .col_expr(
+                channels::Column::NewContent,
+                Expr::value(Some(req.new_content.unwrap_or(false))),
+            )
             .col_expr(channels::Column::Url, Expr::value(cleaned_url))
             .col_expr(channels::Column::ContentType, Expr::value(req.content_type))
             .col_expr(channels::Column::GroupId, Expr::value(req.group_id))
@@ -108,16 +122,16 @@ pub async fn patch_channels_batch(
             .exec(&txn)
             .await
             .map_err(AppError::SeaORM)?;
-
     }
 
     if !new_channels_to_insert.clone().is_empty() {
-        let new_active_models: Vec<channels::ActiveModel> = new_channels_to_insert.clone()
+        let new_active_models: Vec<channels::ActiveModel> = new_channels_to_insert
+            .clone()
             .into_iter()
             .map(|req| {
                 let channel_id = req.id.clone();
                 let cleaned_url = req.url.map(|u| u.replace("@", ""));
-                
+
                 channels::ActiveModel {
                     id: Set(channel_id.clone()),
                     user_id: Set(user_id.clone()),
@@ -137,7 +151,6 @@ pub async fn patch_channels_batch(
             .exec(&txn)
             .await
             .map_err(AppError::SeaORM)?;
-        
     }
 
     txn.commit().await.map_err(AppError::SeaORM)?;
@@ -147,10 +160,7 @@ pub async fn patch_channels_batch(
         .filter(channels::Column::Id.is_in(incoming_ids))
         .filter(channels::Column::GroupId.eq(group_id))
         .filter(channels::Column::UserId.eq(user_id.clone()))
-        .join(
-            JoinType::LeftJoin,
-            channels::Relation::Groups.def(),
-        )
+        .join(JoinType::LeftJoin, channels::Relation::Groups.def())
         .select_only()
         .columns(channels::Column::iter())
         .column_as(groups::Column::Name, "group_name")
@@ -165,7 +175,10 @@ pub async fn patch_channels_batch(
     Ok(Json(ApiResponse::success(updated_channels)))
 }
 
-#[tracing::instrument(name = "Delete missing channels in transaction", skip(txn, group_id, user_id, incoming_channel_ids))]
+#[tracing::instrument(
+    name = "Delete missing channels in transaction",
+    skip(txn, group_id, user_id, incoming_channel_ids)
+)]
 async fn delete_missing_channels_by_group_id_txn(
     txn: &sea_orm::DatabaseTransaction,
     group_id: &str,
@@ -190,14 +203,12 @@ async fn delete_missing_channels_by_group_id_txn(
         .collect();
 
     if !to_delete.is_empty() {
-        
         channels::Entity::delete_many()
             .filter(channels::Column::Id.is_in(to_delete))
             .filter(channels::Column::GroupId.eq(group_id))
             .exec(txn)
             .await
             .map_err(AppError::SeaORM)?;
-
     }
 
     Ok(())
@@ -231,13 +242,11 @@ pub async fn check_group_channel_permission(
         .map_err(AppError::SeaORM)?;
 
     match member_record {
-        Some(record) => {
-            match record.role.as_str() {
-                "editor" => Ok(GroupChannelPermission::Editor),
-                "admin" => Ok(GroupChannelPermission::Admin),
-                _ => Err(AppError::Permission(anyhow::anyhow!("Invalid role"))),
-            }
-        }
+        Some(record) => match record.role.as_str() {
+            "editor" => Ok(GroupChannelPermission::Editor),
+            "admin" => Ok(GroupChannelPermission::Admin),
+            _ => Err(AppError::Permission(anyhow::anyhow!("Invalid role"))),
+        },
         None => Err(AppError::Permission(anyhow::anyhow!(
             "You do not have permission to manage channels in this group"
         ))),

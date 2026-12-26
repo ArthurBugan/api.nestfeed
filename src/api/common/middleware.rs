@@ -39,7 +39,10 @@ impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
             Some(claims) => claims.clone(),
             None => verify_request(&parts.headers)?,
         };
-        Ok(AuthUser { user_id: claims.user_id, email: claims.sub })
+        Ok(AuthUser {
+            user_id: claims.user_id,
+            email: claims.sub,
+        })
     }
 }
 
@@ -53,9 +56,13 @@ fn verify_request(headers: &HeaderMap) -> Result<Claims, AppError> {
 pub fn verify_token(token: &str) -> Result<Claims, AppError> {
     let secret = std::env::var("PAS_TKN")
         .map_err(|_| AppError::Unexpected(anyhow::anyhow!("PAS_TKN is not set")))?;
-    decode::<Claims>(token, &DecodingKey::from_secret(secret.as_ref()), &Validation::new(Algorithm::HS256))
-        .map(|data| data.claims)
-        .map_err(|e| AppError::Authentication(anyhow::anyhow!(e).context("Invalid token")))
+    decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(secret.as_ref()),
+        &Validation::new(Algorithm::HS256),
+    )
+    .map(|data| data.claims)
+    .map_err(|e| AppError::Authentication(anyhow::anyhow!(e).context("Invalid token")))
 }
 
 /// Extracts the JWT from `Authorization: Bearer` or the `auth-token` cookie.
@@ -90,19 +97,34 @@ mod tests {
     fn reads_bearer_and_cookie() {
         let t = token("u1", "a@test.local");
         let mut h = HeaderMap::new();
-        h.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {t}")).unwrap());
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {t}")).unwrap(),
+        );
         assert_eq!(verify_request(&h).unwrap().user_id, "u1");
 
         let mut h = HeaderMap::new();
-        h.insert(header::COOKIE, HeaderValue::from_str(&format!("theme=dark; auth-token={t}")).unwrap());
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("theme=dark; auth-token={t}")).unwrap(),
+        );
         assert_eq!(verify_request(&h).unwrap().sub, "a@test.local");
     }
 
     #[test]
     fn rejects_missing_or_bad_token() {
-        assert!(matches!(verify_request(&HeaderMap::new()), Err(AppError::Authentication(_))));
+        assert!(matches!(
+            verify_request(&HeaderMap::new()),
+            Err(AppError::Authentication(_))
+        ));
         let mut h = HeaderMap::new();
-        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer not-a-jwt"));
-        assert!(matches!(verify_request(&h), Err(AppError::Authentication(_))));
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer not-a-jwt"),
+        );
+        assert!(matches!(
+            verify_request(&h),
+            Err(AppError::Authentication(_))
+        ));
     }
 }

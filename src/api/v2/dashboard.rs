@@ -1,5 +1,5 @@
-use crate::api::common::ApiResponse;
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::ApiResponse;
 use crate::errors::AppError;
 use crate::InnerState;
 use anyhow::Result;
@@ -25,10 +25,16 @@ pub async fn get_dashboard_total(
 ) -> Result<Json<ApiResponse<DashboardTotalResponse>>, AppError> {
     let InnerState { db, .. } = inner;
 
+    let cache_key = inner
+        .redis_cache
+        .user_key(&user_id, "dashboard_total")
+        .await;
 
-    let cache_key = inner.redis_cache.user_key(&user_id, "dashboard_total").await;
-
-    if let Ok(Some(counts)) = inner.redis_cache.get_json::<DashboardTotalResponse>(&cache_key).await {
+    if let Ok(Some(counts)) = inner
+        .redis_cache
+        .get_json::<DashboardTotalResponse>(&cache_key)
+        .await
+    {
         return Ok(Json(ApiResponse::success(counts)));
     }
 

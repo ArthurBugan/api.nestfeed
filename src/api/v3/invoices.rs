@@ -1,13 +1,13 @@
-use axum::{Json, extract::State};
 use crate::api::common::middleware::AuthUser;
-use serde::Serialize;
+use axum::{extract::State, Json};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use serde::Serialize;
 use tracing::error;
 
 use crate::{
-    InnerState,
     api::{common::ApiResponse, v3::entities::subscription_plans_users},
     errors::AppError,
+    InnerState,
 };
 
 #[derive(Debug, Serialize)]
@@ -36,14 +36,16 @@ pub async fn get_invoice_history(
     AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
 ) -> Result<Json<ApiResponse<InvoicesResponse>>, AppError> {
-    let InnerState { sea_db, http_client, .. } = inner;
-
+    let InnerState {
+        sea_db,
+        http_client,
+        ..
+    } = inner;
 
     let dodo_api_key = std::env::var("DODO_API_KEY")
         .map_err(|_| AppError::BadRequest("DODO_API_KEY not set".to_string()))?;
 
-    let environment = std::env::var("DODO_ENVIRONMENT")
-        .unwrap_or_else(|_| "test_mode".to_string());
+    let environment = std::env::var("DODO_ENVIRONMENT").unwrap_or_else(|_| "test_mode".to_string());
 
     let base_url = match environment.as_str() {
         "live_mode" => "https://live.dodopayments.com",

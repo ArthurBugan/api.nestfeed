@@ -69,10 +69,16 @@ fn key_id(token: &str) -> Result<String, AppError> {
         .ok_or_else(|| AppError::Authentication(anyhow::anyhow!("Invalid Apple identity token")))
 }
 
-fn verify_with_keys(token: &str, keys: &JwkSet, audiences: &[String]) -> Result<AppleIdClaims, AppError> {
+fn verify_with_keys(
+    token: &str,
+    keys: &JwkSet,
+    audiences: &[String],
+) -> Result<AppleIdClaims, AppError> {
     let invalid = || AppError::Authentication(anyhow::anyhow!("Invalid Apple identity token"));
     if audiences.iter().all(|a| a.is_empty()) {
-        return Err(AppError::Unexpected(anyhow::anyhow!("Apple client id is not configured")));
+        return Err(AppError::Unexpected(anyhow::anyhow!(
+            "Apple client id is not configured"
+        )));
     }
     let kid = key_id(token)?;
     let jwk = keys.find(&kid).ok_or_else(invalid)?;
@@ -122,7 +128,12 @@ mod tests {
     fn sign(claims: serde_json::Value, kid: &str) -> String {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some(kid.to_string());
-        encode(&header, &claims, &EncodingKey::from_rsa_pem(TEST_KEY_PEM.as_bytes()).unwrap()).unwrap()
+        encode(
+            &header,
+            &claims,
+            &EncodingKey::from_rsa_pem(TEST_KEY_PEM.as_bytes()).unwrap(),
+        )
+        .unwrap()
     }
 
     fn claims(aud: &str) -> serde_json::Value {

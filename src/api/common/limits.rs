@@ -14,7 +14,10 @@ pub struct UsageCounts {
     channels_in_group: i64,
 }
 
-pub async fn get_active_plan_limits(db: &sqlx::PgPool, user_id: &str) -> Result<PlanLimits, AppError> {
+pub async fn get_active_plan_limits(
+    db: &sqlx::PgPool,
+    user_id: &str,
+) -> Result<PlanLimits, AppError> {
     let plan = sqlx::query_as::<_, PlanLimits>(
         r#"SELECT sp.max_channels, sp.max_groups, sp.can_create_subgroups
            FROM subscription_plans_users spu
@@ -22,41 +25,70 @@ pub async fn get_active_plan_limits(db: &sqlx::PgPool, user_id: &str) -> Result<
            WHERE spu.user_id = $1
              AND (spu.ended_at IS NULL OR spu.ended_at > CURRENT_TIMESTAMP)
            ORDER BY spu.started_at DESC
-           LIMIT 1"#
+           LIMIT 1"#,
     )
     .bind(user_id)
     .fetch_optional(db)
     .await
-    .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to fetch subscription plan limits")))?;
+    .map_err(|e| {
+        AppError::Database(
+            anyhow::Error::from(e).context("Failed to fetch subscription plan limits"),
+        )
+    })?;
 
     match plan {
         Some(p) => Ok(p),
-        None => Err(AppError::NotFound("No active subscription plan found".to_string())),
+        None => Err(AppError::NotFound(
+            "No active subscription plan found".to_string(),
+        )),
     }
 }
 
-pub async fn get_usage_counts(db: &sqlx::PgPool, user_id: &str, group_id: &str) -> Result<UsageCounts, AppError> {
-    let channels_total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channels WHERE user_id = $1")
-        .bind(user_id)
-        .fetch_one(db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to count channels")))?;
+pub async fn get_usage_counts(
+    db: &sqlx::PgPool,
+    user_id: &str,
+    group_id: &str,
+) -> Result<UsageCounts, AppError> {
+    let channels_total =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channels WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(db)
+            .await
+            .map_err(|e| {
+                AppError::Database(anyhow::Error::from(e).context("Failed to count channels"))
+            })?;
 
-    let channels_in_group = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channels WHERE user_id = $1 AND group_id = $2")
-        .bind(user_id)
-        .bind(group_id)
-        .fetch_one(db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to count channels in group")))?;
+    let channels_in_group = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM channels WHERE user_id = $1 AND group_id = $2",
+    )
+    .bind(user_id)
+    .bind(group_id)
+    .fetch_one(db)
+    .await
+    .map_err(|e| {
+        AppError::Database(anyhow::Error::from(e).context("Failed to count channels in group"))
+    })?;
 
-    let groups_total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM groups WHERE user_id = $1")
-        .bind(user_id)
-        .fetch_one(db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to count groups")))?;
+    let groups_total =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM groups WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(db)
+            .await
+            .map_err(|e| {
+                AppError::Database(anyhow::Error::from(e).context("Failed to count groups"))
+            })?;
 
-    tracing::info!("Channels total: {}, channels in group: {}, groups total: {}", channels_total, channels_in_group, groups_total);
-    Ok(UsageCounts { channels_total, groups_total, channels_in_group })
+    tracing::info!(
+        "Channels total: {}, channels in group: {}, groups total: {}",
+        channels_total,
+        channels_in_group,
+        groups_total
+    );
+    Ok(UsageCounts {
+        channels_total,
+        groups_total,
+        channels_in_group,
+    })
 }
 
 pub async fn enforce_channel_addition_limit(
@@ -69,7 +101,11 @@ pub async fn enforce_channel_addition_limit(
     let usage = get_usage_counts(db, user_id, group_id).await?;
 
     let remaining_channels = (plan.max_channels as i64) - usage.channels_in_group;
-    tracing::info!("Remaining channels: {}, incoming count: {}", remaining_channels, incoming_count);
+    tracing::info!(
+        "Remaining channels: {}, incoming count: {}",
+        remaining_channels,
+        incoming_count
+    );
     if incoming_count > remaining_channels {
         return Err(AppError::Permission(anyhow::anyhow!(format!(
             "Channel limit exceeded: attempting to add {}, remaining {}",
@@ -78,7 +114,9 @@ pub async fn enforce_channel_addition_limit(
     }
 
     if usage.groups_total > plan.max_groups as i64 {
-        return Err(AppError::Permission(anyhow::anyhow!("Group limit exceeded for current plan")));
+        return Err(AppError::Permission(anyhow::anyhow!(
+            "Group limit exceeded for current plan"
+        )));
     }
 
     Ok(())
@@ -97,11 +135,14 @@ pub async fn enforce_group_creation_limit(
         )));
     }
 
-    let groups_total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM groups WHERE user_id = $1")
-        .bind(user_id)
-        .fetch_one(db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to count groups")))?;
+    let groups_total =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM groups WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(db)
+            .await
+            .map_err(|e| {
+                AppError::Database(anyhow::Error::from(e).context("Failed to count groups"))
+            })?;
 
     if groups_total >= plan.max_groups as i64 {
         return Err(AppError::Permission(anyhow::anyhow!(
@@ -125,12 +166,14 @@ pub async fn enforce_group_sharing_allowed(
            WHERE spu.user_id = $1
              AND (spu.ended_at IS NULL OR spu.ended_at > CURRENT_TIMESTAMP)
            ORDER BY spu.started_at DESC
-           LIMIT 1"#
+           LIMIT 1"#,
     )
     .bind(user_id)
     .fetch_optional(db)
     .await
-    .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to fetch subscription plan name")))?;
+    .map_err(|e| {
+        AppError::Database(anyhow::Error::from(e).context("Failed to fetch subscription plan name"))
+    })?;
 
     match plan_name {
         Some(name) => {
@@ -143,7 +186,9 @@ pub async fn enforce_group_sharing_allowed(
             }
             Ok(())
         }
-        None => Err(AppError::NotFound("No active subscription plan found".to_string())),
+        None => Err(AppError::NotFound(
+            "No active subscription plan found".to_string(),
+        )),
     }
 }
 #[cfg(test)]
@@ -172,10 +217,16 @@ mod tests {
     async fn no_plan_or_only_expired_plan_is_not_found() {
         let db = crate::test_db!();
         let user = fixtures::user(&db.pool, None).await;
-        assert!(matches!(get_active_plan_limits(&db.pool, &user).await, Err(AppError::NotFound(_))));
+        assert!(matches!(
+            get_active_plan_limits(&db.pool, &user).await,
+            Err(AppError::NotFound(_))
+        ));
 
         fixtures::subscribe(&db.pool, &user, "basic", Some(2)).await;
-        assert!(matches!(get_active_plan_limits(&db.pool, &user).await, Err(AppError::NotFound(_))));
+        assert!(matches!(
+            get_active_plan_limits(&db.pool, &user).await,
+            Err(AppError::NotFound(_))
+        ));
     }
 
     #[tokio::test]
@@ -203,13 +254,19 @@ mod tests {
         let user = fixtures::user(&db.pool, None).await;
         fixtures::subscribe(&db.pool, &user, "free", None).await;
 
-        assert!(is_permission(&enforce_group_creation_limit(&db.pool, &user, true).await));
+        assert!(is_permission(
+            &enforce_group_creation_limit(&db.pool, &user, true).await
+        ));
         for _ in 0..2 {
             fixtures::group(&db.pool, &user).await;
         }
-        assert!(enforce_group_creation_limit(&db.pool, &user, false).await.is_ok());
+        assert!(enforce_group_creation_limit(&db.pool, &user, false)
+            .await
+            .is_ok());
         fixtures::group(&db.pool, &user).await;
-        assert!(is_permission(&enforce_group_creation_limit(&db.pool, &user, false).await));
+        assert!(is_permission(
+            &enforce_group_creation_limit(&db.pool, &user, false).await
+        ));
     }
 
     #[tokio::test]
@@ -217,7 +274,9 @@ mod tests {
         let db = crate::test_db!();
         let user = fixtures::user(&db.pool, None).await;
         fixtures::subscribe(&db.pool, &user, "basic", None).await;
-        assert!(enforce_group_creation_limit(&db.pool, &user, true).await.is_ok());
+        assert!(enforce_group_creation_limit(&db.pool, &user, true)
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -229,8 +288,12 @@ mod tests {
         for _ in 0..18 {
             fixtures::channel(&db.pool, &user, &group).await;
         }
-        assert!(enforce_channel_addition_limit(&db.pool, &user, &group, 2).await.is_ok());
-        assert!(is_permission(&enforce_channel_addition_limit(&db.pool, &user, &group, 3).await));
+        assert!(enforce_channel_addition_limit(&db.pool, &user, &group, 2)
+            .await
+            .is_ok());
+        assert!(is_permission(
+            &enforce_channel_addition_limit(&db.pool, &user, &group, 3).await
+        ));
     }
 
     #[tokio::test]
@@ -244,9 +307,16 @@ mod tests {
         fixtures::subscribe(&db.pool, &basic, "basic", None).await;
         fixtures::subscribe(&db.pool, &pro, "pro", None).await;
 
-        assert!(is_permission(&enforce_group_sharing_allowed(&db.pool, &free).await));
-        assert!(enforce_group_sharing_allowed(&db.pool, &basic).await.is_ok());
+        assert!(is_permission(
+            &enforce_group_sharing_allowed(&db.pool, &free).await
+        ));
+        assert!(enforce_group_sharing_allowed(&db.pool, &basic)
+            .await
+            .is_ok());
         assert!(enforce_group_sharing_allowed(&db.pool, &pro).await.is_ok());
-        assert!(matches!(enforce_group_sharing_allowed(&db.pool, &none).await, Err(AppError::NotFound(_))));
+        assert!(matches!(
+            enforce_group_sharing_allowed(&db.pool, &none).await,
+            Err(AppError::NotFound(_))
+        ));
     }
 }

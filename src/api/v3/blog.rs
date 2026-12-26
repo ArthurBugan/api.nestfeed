@@ -1,4 +1,7 @@
-use axum::{extract::{Query, State}, Json};
+use axum::{
+    extract::{Query, State},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -49,8 +52,8 @@ pub async fn get_blog_posts(
     Query(params): Query<BlogQueryParams>,
     State(state): State<crate::InnerState>,
 ) -> Result<Json<BlogResponse>, axum::http::StatusCode> {
-    let directus_url = std::env::var("DIRECTUS_URL")
-        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+    let directus_url =
+        std::env::var("DIRECTUS_URL").map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
     let client = state.http_client;
     let mut query_params = HashMap::new();
 
@@ -129,10 +132,7 @@ pub async fn get_blog_posts(
 
             // Prefix image URL with Directus assets endpoint
             if !blog_post.image.is_empty() && !blog_post.image.starts_with("http") {
-                blog_post.image = format!(
-                    "{}/assets/{}",
-                    directus_url, blog_post.image
-                );
+                blog_post.image = format!("{}/assets/{}", directus_url, blog_post.image);
             }
 
             Some(blog_post)
@@ -155,13 +155,11 @@ pub async fn get_blog_posts(
         })?;
 
         info!("Total count data: {:?}", count_data);
-        
+
         // Handle both string and number formats from Directus
         match count_data["data"][0]["count"].as_str() {
             Some(count_str) => count_str.parse().unwrap_or(0),
-            None => count_data["data"][0]["count"]
-                .as_u64()
-                .unwrap_or(0) as usize,
+            None => count_data["data"][0]["count"].as_u64().unwrap_or(0) as usize,
         }
     } else {
         warn!("Failed to get total post count from Directus, using filtered count as fallback");
@@ -179,13 +177,16 @@ pub async fn get_blog_post_by_slug(
     axum::extract::Path(slug): axum::extract::Path<String>,
     State(state): State<crate::InnerState>,
 ) -> Result<Json<BlogPost>, axum::http::StatusCode> {
-    let directus_url = std::env::var("DIRECTUS_URL")
-        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+    let directus_url =
+        std::env::var("DIRECTUS_URL").map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
     let client = state.http_client;
 
     let response = client
         .get(format!("{}/items/posts", directus_url))
-        .query(&[("filter[slug][_eq]", slug.as_str()), ("filter[status][_eq]", "published")])
+        .query(&[
+            ("filter[slug][_eq]", slug.as_str()),
+            ("filter[status][_eq]", "published"),
+        ])
         .send()
         .await
         .map_err(|e| {
@@ -239,10 +240,7 @@ pub async fn get_blog_post_by_slug(
 
     // Prefix image URL with Directus assets endpoint
     if !blog_post.image.is_empty() && !blog_post.image.starts_with("http") {
-        blog_post.image = format!(
-            "{}/assets/{}",
-            directus_url, blog_post.image
-        );
+        blog_post.image = format!("{}/assets/{}", directus_url, blog_post.image);
     }
 
     Ok(Json(blog_post))

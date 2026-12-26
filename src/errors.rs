@@ -43,7 +43,7 @@ pub enum AppError {
 
     #[error("An unexpected error occurred: {0}")]
     Unexpected(#[from] anyhow::Error), // Catch-all for other anyhow errors
-    
+
     #[error("Validation errors")]
     ValidationErrors(HashMap<String, Vec<String>>),
 }
@@ -52,19 +52,30 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, client_message) = match &self {
             AppError::Authentication(e) => (StatusCode::UNAUTHORIZED, e.to_string()),
-            AppError::Validation(msg) | AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
-            AppError::ValidationErrors(_) => (StatusCode::BAD_REQUEST, "Validation failed".to_string()),
+            AppError::Validation(msg) | AppError::BadRequest(msg) => {
+                (StatusCode::BAD_REQUEST, msg.clone())
+            }
+            AppError::ValidationErrors(_) => {
+                (StatusCode::BAD_REQUEST, "Validation failed".to_string())
+            }
             AppError::UrlParse(e) => (StatusCode::BAD_REQUEST, format!("Invalid URL: {}", e)),
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             AppError::Permission(e) => (StatusCode::FORBIDDEN, e.to_string()),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
             // Server-side failures: the details (SQL, upstream bodies, internal
             // messages) go to the log only, never to the client.
-            AppError::ExternalService(_) => (StatusCode::BAD_GATEWAY, "Upstream service error".to_string()),
-            AppError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, "Operation timed out".to_string()),
-            AppError::Database(_) | AppError::SeaORM(_) | AppError::Unexpected(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
-            }
+            AppError::ExternalService(_) => (
+                StatusCode::BAD_GATEWAY,
+                "Upstream service error".to_string(),
+            ),
+            AppError::Timeout(_) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "Operation timed out".to_string(),
+            ),
+            AppError::Database(_) | AppError::SeaORM(_) | AppError::Unexpected(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            ),
         };
 
         if status.is_server_error() {
@@ -111,15 +122,30 @@ mod tests {
     #[tokio::test]
     async fn variants_map_to_http_status() {
         let cases = [
-            (AppError::Authentication(anyhow::anyhow!("x")), StatusCode::UNAUTHORIZED),
+            (
+                AppError::Authentication(anyhow::anyhow!("x")),
+                StatusCode::UNAUTHORIZED,
+            ),
             (AppError::Validation("x".into()), StatusCode::BAD_REQUEST),
             (AppError::BadRequest("x".into()), StatusCode::BAD_REQUEST),
             (AppError::NotFound("x".into()), StatusCode::NOT_FOUND),
-            (AppError::Permission(anyhow::anyhow!("x")), StatusCode::FORBIDDEN),
+            (
+                AppError::Permission(anyhow::anyhow!("x")),
+                StatusCode::FORBIDDEN,
+            ),
             (AppError::Conflict("x".into()), StatusCode::CONFLICT),
-            (AppError::ExternalService(anyhow::anyhow!("x")), StatusCode::BAD_GATEWAY),
-            (AppError::Database(anyhow::anyhow!("x")), StatusCode::INTERNAL_SERVER_ERROR),
-            (AppError::Unexpected(anyhow::anyhow!("x")), StatusCode::INTERNAL_SERVER_ERROR),
+            (
+                AppError::ExternalService(anyhow::anyhow!("x")),
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                AppError::Database(anyhow::anyhow!("x")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                AppError::Unexpected(anyhow::anyhow!("x")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
         ];
         for (err, expected) in cases {
             let label = err.to_string();
@@ -140,7 +166,13 @@ mod tests {
 
     #[test]
     fn row_not_found_becomes_not_found() {
-        assert!(matches!(AppError::from(sqlx::Error::RowNotFound), AppError::NotFound(_)));
-        assert!(matches!(AppError::from(sqlx::Error::PoolTimedOut), AppError::Database(_)));
+        assert!(matches!(
+            AppError::from(sqlx::Error::RowNotFound),
+            AppError::NotFound(_)
+        ));
+        assert!(matches!(
+            AppError::from(sqlx::Error::PoolTimedOut),
+            AppError::Database(_)
+        ));
     }
 }

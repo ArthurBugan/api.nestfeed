@@ -1,13 +1,13 @@
-use crate::authentication::compute_password_hash;
 use crate::api::common::middleware::AuthUser;
-use crate::authentication::password::{Credentials};
+use crate::authentication::compute_password_hash;
+use crate::authentication::password::Credentials;
 use crate::errors::AppError; // Added
 use crate::InnerState;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::http::{HeaderMap, HeaderName};
-use axum::http::{StatusCode};
 use axum::Json;
-use chrono::{NaiveDateTime};
+use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{Executor, FromRow, PgPool, Postgres, Transaction};
@@ -66,17 +66,23 @@ pub async fn create_user(
     let uuid = Uuid::new_v4().to_string();
 
     let existing_user_check = sqlx::query_as::<_, User>(r#"SELECT * FROM users WHERE email = $1"#)
-    .bind(&user.email)
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to check for existing user: {}", e);
-        AppError::Database(anyhow::Error::from(e).context("Failed to check for existing user"))
-    })?;
+        .bind(&user.email)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to check for existing user: {}", e);
+            AppError::Database(anyhow::Error::from(e).context("Failed to check for existing user"))
+        })?;
 
     if existing_user_check.is_some() {
-        tracing::warn!("Attempted to create user with existing email: {}", user.email);
-        return Err(AppError::Conflict(format!("User with email '{}' already exists", user.email)));
+        tracing::warn!(
+            "Attempted to create user with existing email: {}",
+            user.email
+        );
+        return Err(AppError::Conflict(format!(
+            "User with email '{}' already exists",
+            user.email
+        )));
     }
 
     let password_hash = match user.encrypted_password {
@@ -93,26 +99,33 @@ pub async fn create_user(
 
     transaction.execute(query).await.map_err(|e| {
         tracing::error!("Failed to insert user into database: {}", e);
-        
+
         if let sqlx::Error::Database(db_err) = &e {
             if let Some(constraint) = db_err.constraint() {
                 match constraint {
                     "users_email_key" | "users_email_unique" => {
-                        return AppError::Conflict(format!("User with email '{}' already exists", user.email));
+                        return AppError::Conflict(format!(
+                            "User with email '{}' already exists",
+                            user.email
+                        ));
                     }
                     _ => {
                         tracing::error!("Database constraint violation: {}", constraint);
                     }
                 }
             }
-            
+
             if let Some(code) = db_err.code() {
-                if code == "23505" { // unique_violation
-                    return AppError::Conflict(format!("User with email '{}' already exists", user.email));
+                if code == "23505" {
+                    // unique_violation
+                    return AppError::Conflict(format!(
+                        "User with email '{}' already exists",
+                        user.email
+                    ));
                 }
             }
         }
-        
+
         AppError::Database(anyhow::Error::from(e).context("Failed to create user"))
     })?;
 
@@ -138,15 +151,15 @@ pub async fn create_user(
 }
 
 #[tracing::instrument(name = "Get stored credentials", skip(email, pool))]
-pub async fn get_stored_credentials(
-    email: &str,
-    pool: &PgPool,
-) -> Result<User, AppError> { // Changed return type
+pub async fn get_stored_credentials(email: &str, pool: &PgPool) -> Result<User, AppError> {
+    // Changed return type
     let row = sqlx::query_as::<_, User>(r#"SELECT * FROM users WHERE email = $1"#)
         .bind(email)
         .fetch_one(pool)
         .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to get stored credentials")))?;
+        .map_err(|e| {
+            AppError::Database(anyhow::Error::from(e).context("Failed to get stored credentials"))
+        })?;
 
     Ok(row)
 }
@@ -155,14 +168,21 @@ pub async fn get_stored_credentials(
 pub async fn get_confirmation_token_from_user(
     pool: &PgPool,
     confirmation_token: String,
-) -> Result<String, AppError> { // Changed return type
+) -> Result<String, AppError> {
+    // Changed return type
     let id = sqlx::query_as::<_, User>(r#" SELECT * FROM users WHERE confirmation_token = $1"#)
         .bind(confirmation_token)
         .fetch_one(pool)
         .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to get confirmation token from user")))?
+        .map_err(|e| {
+            AppError::Database(
+                anyhow::Error::from(e).context("Failed to get confirmation token from user"),
+            )
+        })?
         .id
-        .ok_or_else(|| AppError::NotFound("User ID not found for confirmation token".to_string()))?;
+        .ok_or_else(|| {
+            AppError::NotFound("User ID not found for confirmation token".to_string())
+        })?;
 
     Ok(id)
 }
@@ -171,28 +191,33 @@ pub async fn get_confirmation_token_from_user(
 pub async fn get_password_confirmation_token_from_user(
     pool: &PgPool,
     confirmation_token: String,
-) -> Result<String, AppError> { // Changed return type
+) -> Result<String, AppError> {
+    // Changed return type
     // Reset links are valid for one hour after they were sent.
     let id = sqlx::query_as::<_, User>(
         r#"SELECT * FROM users
            WHERE recovery_token = $1
              AND recovery_sent_at > CURRENT_TIMESTAMP - INTERVAL '1 hour'"#,
     )
-        .bind(confirmation_token)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to get password confirmation token")))?
-        .id
-        .ok_or_else(|| AppError::NotFound("User ID not found for password recovery token".to_string()))?;
+    .bind(confirmation_token)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| {
+        AppError::Database(
+            anyhow::Error::from(e).context("Failed to get password confirmation token"),
+        )
+    })?
+    .id
+    .ok_or_else(|| {
+        AppError::NotFound("User ID not found for password recovery token".to_string())
+    })?;
 
     Ok(id)
 }
 
 #[tracing::instrument(name = "Get user id from email", skip(email, pool))]
-pub async fn get_user_id_from_email(
-    pool: &PgPool,
-    email: &str,
-) -> Result<String, AppError> { // Changed return type
+pub async fn get_user_id_from_email(pool: &PgPool, email: &str) -> Result<String, AppError> {
+    // Changed return type
     let id = sqlx::query_as::<_, User>(r#" SELECT * FROM users WHERE email = $1"#)
         .bind(email)
         .fetch_one(pool)
@@ -222,16 +247,20 @@ pub async fn get_language(headers: HeaderMap) -> Result<Json<Value>, (StatusCode
 pub async fn delete_account(
     AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
-) -> Result<Json<Value>, AppError> { // Changed return type
-    let InnerState { db, redis_cache, .. } = inner;
-
+) -> Result<Json<Value>, AppError> {
+    // Changed return type
+    let InnerState {
+        db, redis_cache, ..
+    } = inner;
 
     redis_cache.invalidate_user(&user_id).await;
 
     sqlx::query!("DELETE FROM channels WHERE user_id = $1", &user_id)
         .execute(&db)
         .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete channels")))?;
+        .map_err(|e| {
+            AppError::Database(anyhow::Error::from(e).context("Failed to delete channels"))
+        })?;
 
     sqlx::query!(
         r#"
@@ -246,29 +275,42 @@ pub async fn delete_account(
     .await
     .map_err(|e| {
         AppError::Database(
-            anyhow::Error::from(e).context("Failed to delete share_links for user's groups")
+            anyhow::Error::from(e).context("Failed to delete share_links for user's groups"),
         )
     })?;
 
     sqlx::query!("DELETE FROM groups WHERE user_id = $1", &user_id)
         .execute(&db)
         .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete groups")))?;
+        .map_err(|e| {
+            AppError::Database(anyhow::Error::from(e).context("Failed to delete groups"))
+        })?;
 
     sqlx::query!("DELETE FROM youtube_channels WHERE user_id = $1", &user_id)
         .execute(&db)
         .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete youtube_channels")))?;
+        .map_err(|e| {
+            AppError::Database(anyhow::Error::from(e).context("Failed to delete youtube_channels"))
+        })?;
 
-    sqlx::query!("DELETE FROM subscription_plans_users WHERE user_id = $1", &user_id)
-        .execute(&db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete subscription_plans_users")))?;
+    sqlx::query!(
+        "DELETE FROM subscription_plans_users WHERE user_id = $1",
+        &user_id
+    )
+    .execute(&db)
+    .await
+    .map_err(|e| {
+        AppError::Database(
+            anyhow::Error::from(e).context("Failed to delete subscription_plans_users"),
+        )
+    })?;
 
     sqlx::query!("DELETE FROM sessions WHERE user_id = $1", &user_id)
         .execute(&db)
         .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete sessions")))?;
+        .map_err(|e| {
+            AppError::Database(anyhow::Error::from(e).context("Failed to delete sessions"))
+        })?;
 
     sqlx::query!("DELETE FROM users WHERE id = $1", &user_id)
         .execute(&db)
@@ -288,8 +330,10 @@ pub async fn update_password(
 ) -> Result<Json<Value>, AppError> {
     let InnerState { db, .. } = inner;
 
-
-    let _creds = Credentials { email: user_id.clone(), password: payload.password.clone() };
+    let _creds = Credentials {
+        email: user_id.clone(),
+        password: payload.password.clone(),
+    };
 
     let password_hash = compute_password_hash(payload.password_confirmation).await?;
 

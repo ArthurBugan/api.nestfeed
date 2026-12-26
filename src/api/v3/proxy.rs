@@ -1,9 +1,9 @@
+use crate::api::common::middleware::AuthUser;
+use crate::{api::common::ApiResponse, errors::AppError};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use std::hash::{Hash, Hasher};
 use std::collections::hash_map::DefaultHasher;
-use crate::{api::common::ApiResponse, errors::AppError};
-use crate::api::common::middleware::AuthUser;
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 
 #[derive(Debug, Deserialize)]
@@ -42,11 +42,9 @@ pub async fn fetch_url_metadata(
     let (url, html) = fetch_public_page(&url).await?;
     let url = url.to_string();
 
-    let title: String = extract_meta(&html, "title")
-        .unwrap_or_else(|| "Unknown".to_string());
+    let title: String = extract_meta(&html, "title").unwrap_or_else(|| "Unknown".to_string());
 
-    let name: String = extract_meta(&html, "og:site_name")
-        .unwrap_or_else(|| title.clone());
+    let name: String = extract_meta(&html, "og:site_name").unwrap_or_else(|| title.clone());
 
     let thumbnail: Option<String> = extract_best_image(&html, &url);
 
@@ -57,7 +55,9 @@ pub async fn fetch_url_metadata(
         name,
         thumbnail,
         group_id: payload.group_id,
-        content_type: payload.content_type.unwrap_or_else(|| "website".to_string()),
+        content_type: payload
+            .content_type
+            .unwrap_or_else(|| "website".to_string()),
         url,
         new_content: false,
     })))
@@ -87,21 +87,24 @@ fn extract_meta(html: &str, name: &str) -> Option<String> {
         let close = open_end + lower[open_end..].find("</title>")?;
         return Some(html[open_end..close].trim().to_string());
     }
-    
+
     let patterns = vec![
         format!("property=\"{}\"", search),
         format!("property='{}'", search),
         format!("name=\"{}\"", search),
         format!("name='{}'", search),
     ];
-    
+
     let mut search_start = 0;
     while search_start < lower.len() {
         if let Some(meta_pos) = lower[search_start..].find("<meta") {
             let abs_pos = search_start + meta_pos;
-            let line_end = lower[abs_pos..].find('>').map(|e| e + abs_pos + 1).unwrap_or(lower.len());
+            let line_end = lower[abs_pos..]
+                .find('>')
+                .map(|e| e + abs_pos + 1)
+                .unwrap_or(lower.len());
             let tag = &lower[abs_pos..line_end.min(lower.len())];
-            
+
             let mut has_target = false;
             for pattern in &patterns {
                 if tag.contains(pattern) {
@@ -109,7 +112,7 @@ fn extract_meta(html: &str, name: &str) -> Option<String> {
                     break;
                 }
             }
-            
+
             if has_target {
                 if let Some(cs) = tag.find("content=") {
                     let after = &tag[cs + "content=".len()..];
@@ -121,7 +124,7 @@ fn extract_meta(html: &str, name: &str) -> Option<String> {
                     }
                 }
             }
-            
+
             search_start = line_end;
         } else {
             break;
@@ -138,9 +141,14 @@ fn create_id_from_url(url: &str) -> String {
 
 fn extract_best_image(html: &str, url: &str) -> Option<String> {
     let base = get_base_url(url);
-    
-    let image_meta_tags = vec!["og:image", "og:image:url", "twitter:image", "twitter:image:src"];
-    
+
+    let image_meta_tags = vec![
+        "og:image",
+        "og:image:url",
+        "twitter:image",
+        "twitter:image:src",
+    ];
+
     for tag in image_meta_tags {
         if let Some(img) = extract_meta(html, tag) {
             if !img.is_empty() {
@@ -149,7 +157,7 @@ fn extract_best_image(html: &str, url: &str) -> Option<String> {
             }
         }
     }
-    
+
     Some(format!("{}/favicon.ico", base))
 }
 
@@ -220,8 +228,11 @@ async fn resolve_public(url: &url::Url) -> Result<SocketAddr, AppError> {
 /// GETs a public page, following up to `MAX_REDIRECTS` redirects (each one
 /// re-checked), pinning the connection to the vetted IP and capping the body.
 async fn fetch_public_page(start: &str) -> Result<(url::Url, String), AppError> {
-    let external = |e: reqwest::Error| AppError::ExternalService(anyhow::anyhow!("Failed to fetch URL: {}", e));
-    let mut url = url::Url::parse(start).map_err(|_| AppError::BadRequest("Invalid URL".to_string()))?;
+    let external = |e: reqwest::Error| {
+        AppError::ExternalService(anyhow::anyhow!("Failed to fetch URL: {}", e))
+    };
+    let mut url =
+        url::Url::parse(start).map_err(|_| AppError::BadRequest("Invalid URL".to_string()))?;
 
     for _ in 0..=MAX_REDIRECTS {
         let addr = resolve_public(&url).await?;
@@ -239,8 +250,12 @@ async fn fetch_public_page(start: &str) -> Result<(url::Url, String), AppError> 
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| AppError::ExternalService(anyhow::anyhow!("Redirect without location")))?;
-            url = url.join(location).map_err(|_| AppError::BadRequest("Invalid redirect".to_string()))?;
+                .ok_or_else(|| {
+                    AppError::ExternalService(anyhow::anyhow!("Redirect without location"))
+                })?;
+            url = url
+                .join(location)
+                .map_err(|_| AppError::BadRequest("Invalid redirect".to_string()))?;
             continue;
         }
 
@@ -254,7 +269,9 @@ async fn fetch_public_page(start: &str) -> Result<(url::Url, String), AppError> 
         }
         return Ok((url, String::from_utf8_lossy(&body).into_owned()));
     }
-    Err(AppError::ExternalService(anyhow::anyhow!("Too many redirects")))
+    Err(AppError::ExternalService(anyhow::anyhow!(
+        "Too many redirects"
+    )))
 }
 
 #[cfg(test)]
@@ -264,9 +281,19 @@ mod tests {
     #[test]
     fn private_and_special_addresses_are_not_public() {
         for ip in [
-            "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254",
-            "100.64.0.1", "0.0.0.0", "255.255.255.255", "::1", "fc00::1", "fe80::1",
-            "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
         ] {
             assert!(!is_public_ip(ip.parse().unwrap()), "{ip} must be blocked");
         }
@@ -277,7 +304,13 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_internal_targets_without_fetching() {
-        for u in ["http://127.0.0.1:6379/", "http://169.254.169.254/latest/meta-data/", "http://[::1]/", "ftp://example.com/", "http://localhost:8000/"] {
+        for u in [
+            "http://127.0.0.1:6379/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/",
+            "ftp://example.com/",
+            "http://localhost:8000/",
+        ] {
             let url = url::Url::parse(u).unwrap();
             assert!(resolve_public(&url).await.is_err(), "{u} must be refused");
         }
@@ -289,12 +322,21 @@ mod tests {
             <meta property="og:image" content="https://cdn.example.com/Img/Logo.PNG">
             <meta name="og:site_name" content="MySite"></head></html>"#;
         assert_eq!(extract_meta(html, "title").as_deref(), Some("Café Ñandú"));
-        assert_eq!(extract_meta(html, "og:image").as_deref(), Some("https://cdn.example.com/Img/Logo.PNG"));
-        assert_eq!(extract_meta(html, "og:site_name").as_deref(), Some("MySite"));
+        assert_eq!(
+            extract_meta(html, "og:image").as_deref(),
+            Some("https://cdn.example.com/Img/Logo.PNG")
+        );
+        assert_eq!(
+            extract_meta(html, "og:site_name").as_deref(),
+            Some("MySite")
+        );
     }
 
     #[test]
     fn title_with_attributes() {
-        assert_eq!(extract_meta(r#"<title data-x="1">Hello</title>"#, "title").as_deref(), Some("Hello"));
+        assert_eq!(
+            extract_meta(r#"<title data-x="1">Hello</title>"#, "title").as_deref(),
+            Some("Hello")
+        );
     }
 }

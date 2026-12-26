@@ -4,15 +4,15 @@ use axum::Json;
 use rand::distr::Alphanumeric;
 use rand::*;
 use sqlx::{Executor, Postgres, Transaction};
-use tower_cookies::Cookies;
 use std::collections::HashMap;
+use tower_cookies::Cookies;
 
-use crate::api::common::ApiResponse;
 use crate::api::common::utils::setup_auth_cookie;
+use crate::api::common::ApiResponse;
 use crate::api::v1::login::generate_token;
 use crate::api::v1::user::{create_user, User};
-use crate::InnerState;
-use crate::errors::AppError; // Added
+use crate::errors::AppError;
+use crate::InnerState; // Added
 
 use crate::email::EmailClient;
 
@@ -21,7 +21,7 @@ pub async fn subscribe(
     State(inner): State<InnerState>,
     cookies: Cookies,
     Json(user): Json<User>,
-) -> Result<Json<ApiResponse<String>>,  AppError> {
+) -> Result<Json<ApiResponse<String>>, AppError> {
     let InnerState {
         email_client, db, ..
     } = inner;
@@ -45,14 +45,16 @@ pub async fn subscribe(
     })?;
 
     let access_token = generate_token(&user.email, &user_id)?;
-    setup_auth_cookie(&access_token, &domain, &cookies);    
-    Ok(Json(ApiResponse::success("Subscription process completed successfully".to_owned())))
+    setup_auth_cookie(&access_token, &domain, &cookies);
+    Ok(Json(ApiResponse::success(
+        "Subscription process completed successfully".to_owned(),
+    )))
 }
 
 #[tracing::instrument(name = "Generate subscription token")]
 pub fn generate_subscription_token() -> String {
     let mut rng = rand::rng();
-    
+
     std::iter::repeat_with(|| rng.sample(Alphanumeric))
         .map(char::from)
         .take(56)
@@ -69,7 +71,6 @@ pub async fn send_confirmation_email(
     user: User,
     subscription_token: &str,
 ) -> Result<reqwest::Response, AppError> {
-    
     let confirmation_link = format!(
         "{}/subscriptions/confirm/{}",
         String::from("https://nestfeed.app"),
@@ -104,7 +105,6 @@ pub async fn store_token(
     subscriber_id: &str,
     subscription_token: &str,
 ) -> Result<(), AppError> {
-    
     let query = sqlx::query_as::<_, User>(r#" UPDATE users SET confirmation_token = $1, updated_at = CURRENT_TIMESTAMP, confirmation_sent_at = CURRENT_TIMESTAMP WHERE id = $2"#)
         .bind(subscription_token)
         .bind(subscriber_id);
