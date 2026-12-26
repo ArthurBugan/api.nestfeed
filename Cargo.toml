@@ -35,6 +35,7 @@ tower-http = { version = "0.7.0", features = ["trace", "cors", "request-id"] }
 tonic = { version = "0.14.6", features = ["tls-native-roots", "gzip"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2.6"
 url = "2.5.8"
 uuid = { version = "1.19.0", features = ["v4", "v7"] }
 jsonwebtoken = { version = "10.3.0", features = ["rust_crypto"] }

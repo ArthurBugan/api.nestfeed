@@ -2,12 +2,96 @@
 //!
 //! This module provides custom tracing functions for detailed HTTP request/response logging
 //! with a single span that gets enriched throughout the request lifecycle.
+//!
+//! The span keeps every field (headers, bodies, ...) for the OpenTelemetry
+//! trace export. On stdout each request produces one compact completion line:
+//! [`CompactFields`] leaves the bulky span fields out of the text output, and
+//! header dumps go to DEBUG under the [`HEADERS_TARGET`] target, which stays
+//! quiet unless RUST_LOG names it (e.g. `RUST_LOG=info,http_headers=debug`).
 
 use axum::http::{HeaderMap, Request, Response};
 use std::collections::HashMap;
+use std::fmt::{self, Write as _};
 use std::time::Duration;
 use tower_http::classify::ServerErrorsFailureClass;
+use tracing::field::{Field, Visit};
 use tracing::{info_span, Level, Span};
+use tracing_subscriber::field::RecordFields;
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::{FormatFields, FormattedFields};
+
+/// Target for per-request header dumps (DEBUG). Kept at WARN by the env
+/// filter unless RUST_LOG names it explicitly.
+pub const HEADERS_TARGET: &str = "http_headers";
+
+/// Span/event fields left out of the stdout text output. They are still
+/// recorded on the span and exported with OpenTelemetry traces.
+const STDOUT_SKIPPED_FIELDS: &[&str] = &[
+    "request_headers",
+    "response_headers",
+    "request_body",
+    "response_body",
+    "route_params",
+    "user_agent",
+    "content_type",
+    "content_length",
+    "version",
+];
+
+/// Field formatter for the stdout fmt layer: like the default
+/// `key=value key=value` format, minus [`STDOUT_SKIPPED_FIELDS`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CompactFields;
+
+struct CompactVisitor<'a, 'w> {
+    writer: &'a mut Writer<'w>,
+    first: bool,
+    result: fmt::Result,
+}
+
+impl Visit for CompactVisitor<'_, '_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        let name = field.name();
+        if self.result.is_err() || STDOUT_SKIPPED_FIELDS.contains(&name) {
+            return;
+        }
+        let sep = if self.first { "" } else { " " };
+        self.first = false;
+        self.result = if name == "message" {
+            write!(self.writer, "{sep}{value:?}")
+        } else {
+            write!(self.writer, "{sep}{name}={value:?}")
+        };
+    }
+}
+
+impl<'w> FormatFields<'w> for CompactFields {
+    fn format_fields<R: RecordFields>(&self, mut writer: Writer<'w>, fields: R) -> fmt::Result {
+        let mut visitor = CompactVisitor {
+            writer: &mut writer,
+            first: true,
+            result: Ok(()),
+        };
+        fields.record(&mut visitor);
+        visitor.result
+    }
+
+    fn add_fields(
+        &self,
+        current: &'w mut FormattedFields<Self>,
+        fields: &tracing::span::Record<'_>,
+    ) -> fmt::Result {
+        let mut added = String::new();
+        self.format_fields(Writer::new(&mut added), fields)?;
+        if added.is_empty() {
+            return Ok(());
+        }
+        if !current.fields.is_empty() {
+            current.fields.push(' ');
+        }
+        current.fields.write_str(&added)
+    }
+}
 
 /// Extract user ID from auth-token cookie
 fn extract_user_id<B>(request: &Request<B>) -> Option<String> {
@@ -76,8 +160,6 @@ pub fn make_custom_span<B>(request: &Request<B>) -> Span {
     let method = request.method().as_str();
     let uri = request.uri();
 
-    tracing::debug!("Creating custom span for request: {}", request_id);
-
     let span = info_span!(
         "http_request",
         method = method,
@@ -131,7 +213,10 @@ pub fn on_custom_request<B>(request: &Request<B>, span: &Span) {
 
     let _guard = span.enter();
 
-    tracing::info!(
+    // Method, path, request_id and user_id are span fields, so they appear
+    // on the completion line; only the header dump lives here, at DEBUG.
+    tracing::debug!(
+        target: HEADERS_TARGET,
         method = %request.method(),
         uri = %request.uri(),
         headers = ?headers,
@@ -160,23 +245,24 @@ pub fn on_custom_response<B>(response: &Response<B>, latency: Duration, span: &S
 
     let _guard = span.enter();
 
+    tracing::debug!(target: HEADERS_TARGET, headers = ?headers, "HTTP response headers");
+
+    // One line per request. The enclosing span adds method, uri, query,
+    // request_id, correlation_id and user_id on stdout.
     match log_level {
         Level::INFO => tracing::info!(
-            status = %status,
+            status = status.as_u16(),
             latency_ms = latency_ms,
-            headers = ?headers,
             "HTTP request completed successfully"
         ),
         Level::WARN => tracing::warn!(
-            status = %status,
+            status = status.as_u16(),
             latency_ms = latency_ms,
-            headers = ?headers,
             "HTTP request completed with client error"
         ),
         Level::ERROR => tracing::error!(
-            status = %status,
+            status = status.as_u16(),
             latency_ms = latency_ms,
-            headers = ?headers,
             "HTTP request completed with server error"
         ),
         _ => {}
