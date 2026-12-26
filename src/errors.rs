@@ -48,9 +48,31 @@ pub enum AppError {
     ValidationErrors(HashMap<String, Vec<String>>),
 }
 
+/// True when no pooled Postgres connection became free within the acquire
+/// timeout (Postgres down or the pool saturated): a temporary condition.
+fn is_pool_timeout(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::PoolTimedOut)
+        ) || matches!(
+            c.downcast_ref::<sea_orm::DbErr>(),
+            Some(sea_orm::DbErr::ConnectionAcquire(_))
+        )
+    })
+}
+
+const DB_UNAVAILABLE: &str = "Database temporarily unavailable, please retry";
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, client_message) = match &self {
+            AppError::Database(e) | AppError::Unexpected(e) if is_pool_timeout(e) => {
+                (StatusCode::SERVICE_UNAVAILABLE, DB_UNAVAILABLE.to_string())
+            }
+            AppError::SeaORM(sea_orm::DbErr::ConnectionAcquire(_)) => {
+                (StatusCode::SERVICE_UNAVAILABLE, DB_UNAVAILABLE.to_string())
+            }
             AppError::Authentication(e) => (StatusCode::UNAUTHORIZED, e.to_string()),
             AppError::Validation(msg) | AppError::BadRequest(msg) => {
                 (StatusCode::BAD_REQUEST, msg.clone())
