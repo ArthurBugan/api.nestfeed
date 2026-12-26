@@ -7,9 +7,8 @@ use std::collections::HashMap;
 use tracing::{error, info};
 use chrono::{Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
-use tower_cookies::Cookies;
 use crate::api::common::middleware::AuthUser;
-use crate::{InnerState, api::common::ApiResponse, errors::AppError, api::{v1::user::get_user_id_from_token, v3::entities::{subscription_plans, subscription_plans_users, users}}};
+use crate::{InnerState, api::common::ApiResponse, errors::AppError, api::v3::entities::{subscription_plans, subscription_plans_users, users}};
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CreateCheckoutSessionRequest {
@@ -531,22 +530,13 @@ pub async fn handle_dodo_subscription_webhook(
 }
 
 /// Cancel the user's subscription
-#[tracing::instrument(name = "Cancel user subscription", skip(inner, cookies))]
+#[tracing::instrument(name = "Cancel user subscription", skip(inner))]
 pub async fn cancel_subscription(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
     let db = &inner.sea_db;
     
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .ok_or_else(|| {
-            tracing::warn!("cancel_subscription: Missing authentication token");
-            AppError::Authentication(anyhow::anyhow!("Missing auth token"))
-        })?;
-
-    let user_id = get_user_id_from_token(auth_token).await?;
     
     info!("Canceling subscription for user: {}", user_id);
     

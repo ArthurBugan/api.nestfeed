@@ -1,15 +1,14 @@
 use anyhow::Result;
+use crate::api::common::middleware::AuthUser;
 use axum::{
     extract::{Query, State},
     Json,
 };
 use sea_orm::{ColumnTrait, EntityTrait, FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait, sea_query::Expr};
 use serde::{Deserialize, Serialize};
-use tower_cookies::Cookies;
 
 use crate::{
     api::{
-        v1::user::get_user_id_from_token,
         common::{PaginatedResponse, PaginationInfo},
         v3::entities::{channels, groups},
     },
@@ -41,9 +40,9 @@ pub struct WebsitePaginationParams {
     pub search: Option<String>,
 }
 
-#[tracing::instrument(name = "Get all website channels", skip(cookies, inner))]
+#[tracing::instrument(name = "Get all website channels", skip(inner))]
 pub async fn all_websites_v3(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<WebsitePaginationParams>,
 ) -> Result<Json<PaginatedResponse<WebsiteChannel>>, AppError> {
@@ -53,16 +52,6 @@ pub async fn all_websites_v3(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(25).clamp(1, 100);

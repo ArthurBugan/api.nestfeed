@@ -1,8 +1,8 @@
 use crate::api::common::limits::enforce_channel_addition_limit;
+use crate::api::common::middleware::AuthUser;
 use crate::api::common::utils::timeout_query;
 use crate::api::common::ApiResponse;
 use crate::api::v1::channel::Channel;
-use crate::api::v1::user::get_user_id_from_token;
 use crate::api::v1::youtube::sync_channels_from_youtube;
 use crate::errors::AppError;
 use crate::InnerState;
@@ -13,7 +13,6 @@ use chrono::NaiveDateTime;
 use sea_orm::FromQueryResult;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Postgres, QueryBuilder};
-use tower_cookies::Cookies;
 
 /// Pagination parameters for channel queries
 #[derive(Debug, Deserialize)]
@@ -76,40 +75,18 @@ pub struct PatchChannelsBatchRequest {
     pub channels: Vec<PatchChannelRequest>,
 }
 
-#[tracing::instrument(name = "Get all channels for user", skip(cookies, inner))]
+#[tracing::instrument(name = "Get all channels for user", skip(inner))]
 pub async fn all_channels(
-    cookies: Cookies,
+    user: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<ChannelPaginationParams>,
 ) -> Result<Json<PaginatedChannelsResponse>, AppError> {
 
+    let user_id = user.user_id.clone();
     let fetch_channels_timeout = tokio::time::Duration::from_millis(10000);
     let InnerState { db, .. } = inner.clone();
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
 
-    if auth_token.is_empty() {
-        tracing::warn!("all_channels: Missing authentication token");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = match get_user_id_from_token(auth_token).await {
-        Ok(user_id) => {
-            user_id
-        }
-        Err(e) => {
-            tracing::error!(
-                "all_channels: Failed to extract user_id from token: {:?}",
-                e
-            );
-            return Err(e);
-        }
-    };
-
-    tracing::info!("all_channels: Fetching channels for user_id: {}", user_id);
 
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(25).clamp(1, 100); // Cap at 100 items per page
@@ -292,9 +269,9 @@ pub async fn all_channels(
     };
 
     let inner_for_sync = inner.clone();
-    let cookies_for_sync = cookies.clone();
+    let user_for_sync = user.clone();
     tokio::spawn(async move {
-        if let Err(e) = sync_channels_from_youtube(cookies_for_sync, State(inner_for_sync)).await {
+        if let Err(e) = sync_channels_from_youtube(user_for_sync, State(inner_for_sync)).await {
             tracing::error!("Error syncing channels from YouTube: {:?}", e);
         }
     });
@@ -320,35 +297,15 @@ pub async fn all_channels(
     Ok(Json(response))
 }
 
-#[tracing::instrument(name = "Patch channel by ID", skip(cookies, inner))]
+#[tracing::instrument(name = "Patch channel by ID", skip(inner))]
 pub async fn patch_channel(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(channel_id): Path<String>,
     Json(payload): Json<PatchChannelRequest>,
 ) -> Result<Json<ApiResponse<ChannelWithGroup>>, AppError> {
     let InnerState { db, sea_db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("patch_channel: Missing authentication token");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = match get_user_id_from_token(auth_token).await {
-        Ok(user_id) => user_id,
-        Err(e) => {
-            tracing::error!(
-                "patch_channel: Failed to extract user_id from token: {:?}",
-                e
-            );
-            return Err(e);
-        }
-    };
 
     // The destination group must be one the caller can write to.
     crate::api::v3::channels::check_group_channel_permission(&sea_db, &payload.group_id, &user_id).await?;
@@ -709,9 +666,9 @@ pub async fn all_channels_by_group_id(
     Ok(channels)
 }
 
-#[tracing::instrument(name = "Get channel by ID", skip(cookies, inner))]
+#[tracing::instrument(name = "Get channel by ID", skip(inner))]
 pub async fn get_channel_by_id(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(channel_id): Path<String>,
 ) -> Result<Json<ApiResponse<ChannelWithGroup>>, AppError> {
@@ -719,28 +676,6 @@ pub async fn get_channel_by_id(
     let fetch_channel_timeout = tokio::time::Duration::from_millis(5000); // 5 seconds timeout
     let InnerState { db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("get_channel_by_id: Missing authentication token");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = match get_user_id_from_token(auth_token).await {
-        Ok(user_id) => {
-            user_id
-        }
-        Err(e) => {
-            tracing::error!(
-                "get_channel_by_id: Failed to extract user_id from token: {:?}",
-                e
-            );
-            return Err(e);
-        }
-    };
 
     let cache_key = inner.redis_cache.user_key(&user_id, &format!("channel:{}", channel_id)).await;
     if let Ok(Some(cached_response)) = inner
@@ -807,9 +742,9 @@ pub async fn get_channel_by_id(
     Ok(Json(ApiResponse::success(channel)))
 }
 
-#[tracing::instrument(name = "Delete channel by ID", skip(cookies, inner), fields(channel_id = %channel_id))]
+#[tracing::instrument(name = "Delete channel by ID", skip(inner), fields(channel_id = %channel_id))]
 pub async fn delete_channel(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(channel_id): Path<String>,
 ) -> Result<Json<ApiResponse<String>>, Json<ApiResponse<String>>> {
@@ -817,31 +752,6 @@ pub async fn delete_channel(
     let delete_channel_timeout = tokio::time::Duration::from_millis(5000); // 5 seconds timeout
     let InnerState { db, redis_cache, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("delete_channel: Missing authentication token");
-        return Err(Json(ApiResponse::error("Missing token".to_string())));
-    }
-
-    let user_id = match get_user_id_from_token(auth_token).await {
-        Ok(user_id) => {
-            user_id
-        }
-        Err(e) => {
-            tracing::error!(
-                "delete_channel: Failed to extract user_id from token: {:?}",
-                e
-            );
-            return Err(Json(ApiResponse::error(format!(
-                "Failed to extract user_id from token: {:?}",
-                e
-            ))));
-        }
-    };
 
     let result: Result<ApiResponse<String>, ApiResponse<String>> = match tokio::time::timeout(
         delete_channel_timeout,

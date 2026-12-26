@@ -1,12 +1,12 @@
 use axum::{Json, extract::State};
+use crate::api::common::middleware::AuthUser;
 use serde::Serialize;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use tower_cookies::Cookies;
 use tracing::error;
 
 use crate::{
     InnerState,
-    api::{common::ApiResponse, v1::user::get_user_id_from_token, v3::entities::subscription_plans_users},
+    api::{common::ApiResponse, v3::entities::subscription_plans_users},
     errors::AppError,
 };
 
@@ -31,23 +31,13 @@ pub struct InvoicesResponse {
     pub items: Vec<InvoiceItem>,
 }
 
-#[tracing::instrument(name = "Get Dodo invoice history", skip(cookies, inner))]
+#[tracing::instrument(name = "Get Dodo invoice history", skip(inner))]
 pub async fn get_invoice_history(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
 ) -> Result<Json<ApiResponse<InvoicesResponse>>, AppError> {
     let InnerState { sea_db, http_client, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let dodo_api_key = std::env::var("DODO_API_KEY")
         .map_err(|_| AppError::BadRequest("DODO_API_KEY not set".to_string()))?;

@@ -3,6 +3,7 @@ use axum::{
     response::{IntoResponse, Redirect},
     Json,
 };
+use crate::api::common::middleware::AuthUser;
 use axum::http::HeaderMap;
 use crate::api::v1::oauth::oauth_http_client;
 use oauth2::{AuthorizationCode, TokenResponse};
@@ -194,22 +195,14 @@ pub async fn discord_login(
     ))
 }
 
-#[tracing::instrument(name = "Check Discord session", skip(inner, cookies))]
+#[tracing::instrument(name = "Check Discord session", skip(inner))]
 pub async fn check_discord_session(
     State(inner): State<InnerState>,
-    cookies: Cookies,
+    AuthUser { email, .. }: AuthUser,
 ) -> Result<Json<ApiResponse<SocialLoginSessionStatus>>, AppError> {
 
     let InnerState { db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token").map(|cookie| cookie.value().to_string())
-        .ok_or_else(|| {
-            tracing::warn!("No auth token found in cookies");
-            AppError::Authentication(anyhow::anyhow!("No authentication token"))
-        })?;
-
-    let email = crate::api::v1::user::get_email_from_token(auth_token).await?;
 
     let session: Option<Session> = sqlx::query_as::<_, Session>(
         "SELECT expires_at FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'discord'",
@@ -247,22 +240,14 @@ pub async fn check_discord_session(
     }
 }
 
-#[tracing::instrument(name = "Disconnect Discord session", skip(inner, cookies))]
+#[tracing::instrument(name = "Disconnect Discord session", skip(inner))]
 pub async fn disconnect_discord(
     State(inner): State<InnerState>,
-    cookies: Cookies,
+    AuthUser { email, .. }: AuthUser,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
 
     let InnerState { db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token").map(|cookie| cookie.value().to_string())
-        .ok_or_else(|| {
-            tracing::warn!("No auth token found in cookies");
-            AppError::Authentication(anyhow::anyhow!("No authentication token"))
-        })?;
-
-    let email = crate::api::v1::user::get_email_from_token(auth_token).await?;
 
     sqlx::query(
         "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'discord'",

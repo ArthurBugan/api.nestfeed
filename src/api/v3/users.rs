@@ -1,15 +1,14 @@
 use anyhow::Result;
+use crate::api::common::middleware::AuthUser;
 use axum::{extract::State, Json};
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
 use sea_orm::{ColumnTrait, EntityTrait, FromQueryResult, QueryFilter};
 use serde::{Deserialize, Serialize};
-use tower_cookies::Cookies;
 
 use crate::{
     api::{
         common::ApiResponse,
-        v1::user::get_user_id_from_token,
         v3::entities::{
             subscription_plans, subscription_plans_users, users,
         },
@@ -44,22 +43,14 @@ pub struct User {
     pub youtube_synced: bool,
 }
 
-#[tracing::instrument(name = "Get current user data", skip(cookies, inner))]
+#[tracing::instrument(name = "Get current user data", skip(inner))]
 pub async fn me(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
 ) -> Result<Json<ApiResponse<User>>, AppError> {
     let db = &inner.sea_db;
 
     // 1. Auth token
-    let auth_token = cookies
-        .get("auth-token").map(|cookie| cookie.value().to_string())
-        .ok_or_else(|| {
-            tracing::warn!("No auth token found in cookies");
-            AppError::Authentication(anyhow::anyhow!("No authentication token"))
-        })?;
-
-    let user_id = get_user_id_from_token(auth_token.to_string()).await?;
 
     // 2. Load user + subscription plans in ONE query
     let user = match users::Entity::find()

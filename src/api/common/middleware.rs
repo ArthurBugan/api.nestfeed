@@ -46,9 +46,14 @@ impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
 fn verify_request(headers: &HeaderMap) -> Result<Claims, AppError> {
     let token = extract_token(headers)
         .ok_or_else(|| AppError::Authentication(anyhow::anyhow!("Missing token")))?;
+    verify_token(&token)
+}
+
+/// Checks the signature and expiry of one of our session JWTs.
+pub fn verify_token(token: &str) -> Result<Claims, AppError> {
     let secret = std::env::var("PAS_TKN")
         .map_err(|_| AppError::Unexpected(anyhow::anyhow!("PAS_TKN is not set")))?;
-    decode::<Claims>(&token, &DecodingKey::from_secret(secret.as_ref()), &Validation::new(Algorithm::HS256))
+    decode::<Claims>(token, &DecodingKey::from_secret(secret.as_ref()), &Validation::new(Algorithm::HS256))
         .map(|data| data.claims)
         .map_err(|e| AppError::Authentication(anyhow::anyhow!(e).context("Invalid token")))
 }

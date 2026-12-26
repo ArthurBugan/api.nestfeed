@@ -1,10 +1,10 @@
 use anyhow::Result;
+use crate::api::common::middleware::AuthUser;
 use axum::{
     extract::{Path, State},
     Json,
 };
 use std::collections::HashSet;
-use tower_cookies::Cookies;
 
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, 
@@ -16,7 +16,6 @@ use crate::api::common::limits::enforce_channel_addition_limit;
 use crate::{
     api::{
         common::ApiResponse,
-        v1::user::get_user_id_from_token,
         v2::channels::{ChannelWithGroup, PatchChannelsBatchRequest},
         v3::entities::{channels, group_members, groups},
     },
@@ -31,9 +30,9 @@ pub enum GroupChannelPermission {
     Admin,
 }
 
-#[tracing::instrument(name = "Patch v3 multiple channels in batch (Optimized)", skip(cookies, inner))]
+#[tracing::instrument(name = "Patch v3 multiple channels in batch (Optimized)", skip(inner))]
 pub async fn patch_channels_batch(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
     Json(payload): Json<PatchChannelsBatchRequest>,
@@ -45,16 +44,7 @@ pub async fn patch_channels_batch(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
 
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
     let incoming_ids: Vec<String> = payload.channels.iter().map(|c| c.id.clone()).collect();
 
     check_group_channel_permission(&sea_db, &group_id, &user_id).await?;

@@ -21,14 +21,13 @@
 //!
 //! The app groups + creates entities itself (limits/dedupes stay app-side).
 
+use crate::api::common::middleware::AuthUser;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tower_cookies::Cookies;
 
 use crate::api::v1::auth::renew_token;
-use crate::api::v1::user::get_email_from_token;
 use crate::errors::AppError;
 use crate::InnerState;
 use axum::{extract::State, Json};
@@ -606,25 +605,12 @@ async fn resolve_link(
 /// width ~8 links are in flight, typically finishing in a couple of seconds.
 const RESOLVE_CONCURRENCY: usize = 8;
 
-#[tracing::instrument(name = "Resolve YouTube links", skip(cookies, inner))]
+#[tracing::instrument(name = "Resolve YouTube links", skip(inner))]
 pub async fn resolve(
-    cookies: Cookies,
+    AuthUser { email, .. }: AuthUser,
     State(inner): State<InnerState>,
     Json(req): Json<ResolveRequest>,
 ) -> Result<Json<ResolveResponse>, AppError> {
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing auth token")));
-    }
-    // Token → email (for the Google session lookup later) + validity check
-    // (auth middleware already did the heavy lifting).
-    let email = get_email_from_token(auth_token).await.map_err(|e| {
-        tracing::warn!("youtube-import: token validation failed: {e}");
-        e
-    })?;
 
     if req.links.len() > 50 {
         return Err(AppError::Validation("Resolve at most 50 links per request".into()));

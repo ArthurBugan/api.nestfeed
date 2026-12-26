@@ -1,5 +1,5 @@
 use crate::api::common::utils::timeout_query;
-use crate::api::v1::user::get_user_id_from_token;
+use crate::api::common::middleware::AuthUser;
 use crate::errors::AppError;
 use crate::InnerState;
 use anyhow::Result;
@@ -9,7 +9,6 @@ use chrono::NaiveDateTime;
 use sea_orm::FromQueryResult;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Postgres, QueryBuilder};
-use tower_cookies::Cookies;
 
 /// Pagination parameters for anime queries
 #[derive(Debug, Deserialize)]
@@ -55,25 +54,15 @@ pub struct UnifiedAnime {
     pub launch_year: Option<i32>,
 }
 
-#[tracing::instrument(name = "Get all animes", skip(cookies, inner))]
+#[tracing::instrument(name = "Get all animes", skip(inner))]
 pub async fn all_animes(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<AnimePaginationParams>,
 ) -> Result<Json<PaginatedAnimesResponse>, AppError> {
     let _start_time = std::time::Instant::now();
     let InnerState { db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(25).clamp(1, 100);

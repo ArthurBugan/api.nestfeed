@@ -2,16 +2,16 @@ use axum::{
     extract::{Path, State},
     Json,
 };
+use crate::api::common::middleware::AuthUser;
 use chrono::{Duration, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use tower_cookies::Cookies;
 use uuid::{Uuid};
 
 use crate::api::{common::cache::RedisCache, v2::channels::all_channels_by_group_id};
 use crate::api::v2::groups::Group;
 use crate::api::{
-    common::ApiResponse, v1::user::get_user_id_from_token, v2::channels::ChannelWithGroup,
+    common::ApiResponse, v2::channels::ChannelWithGroup,
 };
 use crate::{errors::AppError, InnerState};
 use futures::future::BoxFuture;
@@ -57,25 +57,11 @@ pub struct ConsumedShareLinkResponse {
 #[tracing::instrument(name = "Generate share link", skip(inner))]
 pub async fn generate_share_link(
     State(inner): State<InnerState>,
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     Json(payload): Json<GenerateShareLinkRequest>,
 ) -> Result<Json<ApiResponse<GenerateShareLinkResponse>>, AppError> {
     let InnerState { db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("generate_share_link: Missing authentication token");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing authentication token")));
-    }
-
-    let user_id = match crate::api::v1::user::get_user_id_from_token(auth_token).await {
-        Ok(id) => id,
-        Err(e) => return Err(AppError::Authentication(anyhow::anyhow!(format!("Authentication error: {}", e)))),
-    };
 
     let is_owner_or_admin = match sqlx::query_scalar::<_, bool>(
         r#"
@@ -155,30 +141,14 @@ pub async fn generate_share_link(
     })))
 }
 
-#[tracing::instrument(name = "Get share link details", skip(inner, cookies))]
+#[tracing::instrument(name = "Get share link details", skip(inner))]
 pub async fn get_share_link(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(link_code): Path<String>,
 ) -> Json<ApiResponse<ConsumedShareLinkResponse>> {
     let InnerState { db, .. } = inner.clone();
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("get_share_link: Missing authentication token");
-        return Json(ApiResponse::error(
-            "Missing authentication token".to_string(),
-        ));
-    }
-
-    let user_id = match get_user_id_from_token(auth_token).await {
-        Ok(id) => id,
-        Err(e) => return Json(ApiResponse::error(format!("Authentication error: {}", e))),
-    };
 
     // 1. Find the share link in the database
     let share_link = match sqlx::query_as::<_, ShareLink>(
@@ -372,30 +342,14 @@ fn copy_group_recursive(
 })
 }
 
-#[tracing::instrument(name = "Consume share link", skip(inner, cookies))]
+#[tracing::instrument(name = "Consume share link", skip(inner))]
 pub async fn consume_share_link(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path((link_type, link_code)): Path<(String, String)>,
 ) -> Json<ApiResponse<ConsumedShareLinkResponse>> {
     let InnerState { db, .. } = inner.clone();
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("consume_share_link: Missing authentication token");
-        return Json(ApiResponse::error(
-            "Missing authentication token".to_string(),
-        ));
-    }
-
-    let user_id = match get_user_id_from_token(auth_token).await {
-        Ok(id) => id,
-        Err(e) => return Json(ApiResponse::error(format!("Authentication error: {}", e))),
-    };
 
     // 1. Find the share link in the database
     let share_link = match sqlx::query_as::<_, ShareLink>(

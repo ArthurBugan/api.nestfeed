@@ -1,6 +1,6 @@
 use crate::authentication::compute_password_hash;
+use crate::api::common::middleware::AuthUser;
 use crate::authentication::password::{Credentials};
-use crate::api::v1::login::Claims;
 use crate::errors::AppError; // Added
 use crate::InnerState;
 use axum::extract::State;
@@ -8,11 +8,9 @@ use axum::http::{HeaderMap, HeaderName};
 use axum::http::{StatusCode};
 use axum::Json;
 use chrono::{NaiveDateTime};
-use jsonwebtoken::{decode, DecodingKey, Validation, Algorithm};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{Executor, FromRow, PgPool, Postgres, Transaction};
-use tower_cookies::Cookies;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize, FromRow, Clone, Default)]
@@ -205,31 +203,10 @@ pub async fn get_user_id_from_email(
     Ok(id)
 }
 
-#[tracing::instrument(name = "Get email from token", skip(token))]
-pub async fn get_email_from_token(token: String) -> Result<String, AppError> { // Changed return type and error handling
-    let secret = std::env::var("PAS_TKN")
-        .map_err(|e| AppError::Unexpected(anyhow::anyhow!(e).context("PAS_TKN Env must be set")))?;
-    let token_data = decode::<Claims>(
-        &token,
-        &DecodingKey::from_secret(secret.as_ref()),
-        &Validation::new(Algorithm::HS256), // Specify algorithm, ensure it matches token generation
-    )
-    .map_err(|e| AppError::Authentication(anyhow::anyhow!(e).context("Failed to decode token")))?;
-
-    Ok(token_data.claims.sub)
-}
-
-pub async fn get_user_id_from_token(token: String) -> Result<String, AppError> { // Changed return type and error handling
-    let secret = std::env::var("PAS_TKN")
-        .map_err(|e| AppError::Unexpected(anyhow::anyhow!(e).context("PAS_TKN Env must be set")))?;
-    let token_data = decode::<Claims>(
-        &token,
-        &DecodingKey::from_secret(secret.as_ref()),
-        &Validation::new(Algorithm::HS256), // Specify algorithm, ensure it matches token generation
-    )
-    .map_err(|e| AppError::Unexpected(anyhow::anyhow!(e).context("Failed to decode token")))?;
-
-    Ok(token_data.claims.user_id)
+/// Email of the caller holding `token`. Only the OAuth callbacks need this;
+/// handlers take the `AuthUser` extractor.
+pub async fn get_email_from_token(token: String) -> Result<String, AppError> {
+    Ok(crate::api::common::middleware::verify_token(&token)?.sub)
 }
 
 pub async fn get_language(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, String)> {
@@ -243,17 +220,11 @@ pub async fn get_language(headers: HeaderMap) -> Result<Json<Value>, (StatusCode
 }
 
 pub async fn delete_account(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
 ) -> Result<Json<Value>, AppError> { // Changed return type
     let InnerState { db, redis_cache, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .ok_or_else(|| AppError::Unexpected(anyhow::anyhow!("Missing auth-token cookie")));
-
-    let user_id = get_user_id_from_token(auth_token?).await?;
 
     redis_cache.invalidate_user(&user_id).await;
 
@@ -309,20 +280,15 @@ pub async fn delete_account(
     Ok(Json(json!({ "success": "true" })))
 }
 
-#[tracing::instrument(name = "Update user password", skip(cookies, inner, payload))]
+#[tracing::instrument(name = "Update user password", skip(inner, payload))]
 pub async fn update_password(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Json(payload): Json<UpdatePasswordRequest>,
 ) -> Result<Json<Value>, AppError> {
     let InnerState { db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .ok_or_else(|| AppError::Unexpected(anyhow::anyhow!("Missing auth-token cookie")))?;
 
-    let user_id = get_user_id_from_token(auth_token).await?;
     let _creds = Credentials { email: user_id.clone(), password: payload.password.clone() };
 
     let password_hash = compute_password_hash(payload.password_confirmation).await?;

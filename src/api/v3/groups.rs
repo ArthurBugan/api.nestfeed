@@ -1,4 +1,5 @@
 use anyhow::Result;
+use crate::api::common::middleware::AuthUser;
 use axum::{
     extract::{Path, Query, State},
     Json,
@@ -10,14 +11,12 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use tower_cookies::Cookies;
 use uuid::Uuid;
 
 use crate::{
     api::{
         common::{ApiResponse, PaginatedResponse, PaginationInfo, PaginationParams},
         v1::auth::renew_token,
-        v1::user::{get_email_from_token, get_user_id_from_token},
         v2::channels::ChannelWithGroup,
         v2::groups::Group,
         v3::entities::{channels, group_members, groups, videos},
@@ -44,9 +43,9 @@ struct GroupWithCountRow {
     pub channel_count: Option<i64>,
 }
 
-#[tracing::instrument(name = "Get all groups v3 (Optimized)", skip(cookies, inner))]
+#[tracing::instrument(name = "Get all groups v3 (Optimized)", skip(inner))]
 pub async fn all_groups_v3(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<PaginationParams>,
 ) -> Result<Json<PaginatedResponse<Group>>, AppError> {
@@ -56,16 +55,6 @@ pub async fn all_groups_v3(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(10).clamp(1, 100);
@@ -220,26 +209,15 @@ pub struct CreateChannelRequest {
 }
 
 /// Create a new channel in a group
-#[tracing::instrument(name = "Create channel in group v3", skip(cookies, inner, payload))]
+#[tracing::instrument(name = "Create channel in group v3", skip(inner, payload))]
 pub async fn create_channel_in_group(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
     Json(payload): Json<CreateChannelRequest>,
 ) -> Result<Json<ApiResponse<ChannelWithGroup>>, AppError> {
     let InnerState { sea_db, redis_cache, .. } = inner;
 
-    // Authenticate user
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     // Check if channel_id is provided - look up existing channel via GET /api/v2/channels/{id} logic
     let target_group_id = if let Some(channel_id) = payload.channel_id {
@@ -381,26 +359,15 @@ pub struct VideoQueryParams {
 }
 
 /// Get latest videos from channels in a group with pagination
-#[tracing::instrument(name = "Get group videos", skip(cookies, inner))]
+#[tracing::instrument(name = "Get group videos", skip(inner))]
 pub async fn get_group_videos(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
     Query(params): Query<VideoQueryParams>,
 ) -> Result<Json<PaginatedResponse<VideoResponse>>, AppError> {
     let InnerState { sea_db, .. } = inner;
 
-    // Authenticate user
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let group = groups::Entity::find()
         .filter(groups::Column::Id.eq(&group_id))
@@ -483,24 +450,14 @@ pub async fn get_group_videos(
 }
 
 /// Delete all videos from a group
-#[tracing::instrument(name = "Delete group videos", skip(cookies, inner))]
+#[tracing::instrument(name = "Delete group videos", skip(inner))]
 pub async fn delete_group_videos(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
     let InnerState { sea_db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let group = groups::Entity::find()
         .filter(groups::Column::Id.eq(&group_id))
@@ -528,26 +485,14 @@ pub async fn delete_group_videos(
 }
 
 /// Sync videos from YouTube for all channels in a group
-#[tracing::instrument(name = "Sync group videos from YouTube", skip(cookies, inner))]
+#[tracing::instrument(name = "Sync group videos from YouTube", skip(inner))]
 pub async fn sync_group_videos(
-    cookies: Cookies,
+    AuthUser { user_id, email }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
     let InnerState { sea_db, db, http_client, .. } = inner;
 
-    // Authenticate user
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token.clone()).await?;
-    let email = get_email_from_token(auth_token).await?;
 
     let group = groups::Entity::find()
         .filter(groups::Column::Id.eq(&group_id))
@@ -665,24 +610,14 @@ pub async fn sync_group_videos(
     }
 }
 
-#[tracing::instrument(name = "Get groups with groupshelf enabled", skip(cookies, inner))]
+#[tracing::instrument(name = "Get groups with groupshelf enabled", skip(inner))]
 pub async fn get_groupshelf_groups(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<PaginationParams>,
 ) -> Result<Json<PaginatedResponse<Group>>, AppError> {
     let InnerState { sea_db, redis_cache, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(10).clamp(1, 100);
@@ -799,24 +734,14 @@ pub async fn get_groupshelf_groups(
     Ok(Json(response))
 }
 
-#[tracing::instrument(name = "Copy groupshelf group to user", skip(cookies, inner))]
+#[tracing::instrument(name = "Copy groupshelf group to user", skip(inner))]
 pub async fn copy_groupshelf_group(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<ApiResponse<Group>>, AppError> {
     let InnerState { sea_db, redis_cache, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let source_group = groups::Entity::find()
         .filter(groups::Column::Id.eq(&group_id))
@@ -1001,9 +926,9 @@ pub struct SubgroupFlat {
     pub enable_groupshelf: Option<bool>,
 }
 
-#[tracing::instrument(name = "Get subgroups by group ID", skip(cookies, inner))]
+#[tracing::instrument(name = "Get subgroups by group ID", skip(inner))]
 pub async fn get_subgroups_by_channel(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<Vec<SubgroupFlat>>, AppError> {
@@ -1013,16 +938,6 @@ pub async fn get_subgroups_by_channel(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let cache_key = redis_cache.user_key(&user_id, &format!("subgroups:{}", group_id)).await;
 

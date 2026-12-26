@@ -1,4 +1,5 @@
 use crate::api::common::{PaginatedResponse, PaginationParams};
+use crate::api::common::middleware::AuthUser;
 use crate::errors::AppError;
 use anyhow::Result;
 use axum::extract::{Path, Query, State};
@@ -6,11 +7,9 @@ use axum::Json;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use tower_cookies::Cookies;
 use uuid::Uuid;
 use crate::api::common::limits::enforce_group_creation_limit;
 
-use crate::api::v1::user::{get_email_from_token, get_user_id_from_token};
 use crate::api::v2::channels::{all_channels_by_group_id, ChannelWithGroup};
 use crate::InnerState;
 
@@ -89,24 +88,14 @@ pub struct BulkUpdateDisplayOrderRequest {
     pub orders: Vec<GroupDisplayOrder>,
 }
 
-#[tracing::instrument(name = "Bulk update groups display order", skip(cookies, inner, payload))]
+#[tracing::instrument(name = "Bulk update groups display order", skip(inner, payload))]
 pub async fn bulk_update_display_order(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Json(payload): Json<BulkUpdateDisplayOrderRequest>,
 ) -> Result<Json<UpdateDisplayOrderResponse>, AppError> {
     let InnerState { db, redis_cache, .. } = inner;
     
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
     
     let mut tx = db.begin().await?;
     
@@ -136,22 +125,21 @@ pub struct GetGroupResponse {
     pub data: Group,
 }
 
-#[tracing::instrument(name = "Get all groups for user", skip(cookies, inner))]
-#[axum::debug_handler]
+#[tracing::instrument(name = "Get all groups for user", skip(inner))]
 pub async fn all_groups(
-    cookies: Cookies,
+    user: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<PaginationParams>,
 ) -> Result<Json<PaginatedResponse<Group>>, AppError> {
-    crate::api::v3::groups::all_groups_v3(cookies, State(inner), Query(params)).await
+    crate::api::v3::groups::all_groups_v3(user, State(inner), Query(params)).await
 }
 
 #[tracing::instrument(
     name = "Update group display order (gap-based)",
-    skip(cookies, inner, payload)
+    skip(inner, payload)
 )]
 pub async fn update_display_order(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
     Json(payload): Json<UpdateDisplayOrderRequest>,
@@ -160,45 +148,7 @@ pub async fn update_display_order(
     let InnerState { db, .. } = inner;
     let update_timeout = tokio::time::Duration::from_millis(5000);
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
 
-    if auth_token.is_empty() {
-        tracing::warn!("Authentication failed: Missing auth token");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let email = get_email_from_token(auth_token).await?;
-
-    let user_id_query = r#"
-        SELECT id FROM users WHERE email = $1
-    "#;
-
-    let user_id = match tokio::time::timeout(
-        update_timeout,
-        sqlx::query_scalar::<_, String>(user_id_query)
-            .bind(&email)
-            .fetch_one(&db),
-    )
-    .await
-    {
-        Ok(Ok(id)) => {
-            id
-        }
-        Ok(Err(e)) => {
-            tracing::error!("Database error while fetching user ID: {:?}", e);
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while fetching user ID: {:?}", elapsed);
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                update_timeout
-            )));
-        }
-    };
 
     let verify_query = r#"
         SELECT g.id, g.display_order, g.nesting_level
@@ -220,7 +170,7 @@ pub async fn update_display_order(
             tracing::warn!(
                 "Group {} not found or user {} does not own it",
                 group_id,
-                email
+                user_id
             );
             return Err(AppError::NotFound(format!(
                 "Group '{}' not found",
@@ -341,9 +291,9 @@ pub async fn update_display_order(
     }
 }
 
-#[tracing::instrument(name = "Create new group", skip(cookies, inner))]
+#[tracing::instrument(name = "Create new group", skip(inner))]
 pub async fn create_group(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Json(payload): Json<CreateGroupRequest>,
 ) -> Result<Json<CreateGroupResponse>, AppError> {
@@ -351,17 +301,6 @@ pub async fn create_group(
     let InnerState { db, .. } = inner;
     let create_timeout = tokio::time::Duration::from_millis(5000);
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("Authentication failed: Missing auth token");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     enforce_group_creation_limit(&db, &user_id, payload.parent_id.is_some()).await?;
 
@@ -542,11 +481,11 @@ pub async fn create_group(
 
 #[tracing::instrument(
     name = "Delete group with cascade",
-    skip(cookies, inner),
+    skip(inner),
     fields(group_id = %group_id)
 )]
 pub async fn delete_group(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<UpdateDisplayOrderResponse>, AppError> {
@@ -554,45 +493,7 @@ pub async fn delete_group(
     let InnerState { db, .. } = inner;
     let delete_timeout = tokio::time::Duration::from_millis(10000);
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
 
-    if auth_token.is_empty() {
-        tracing::warn!("Authentication failed: Missing auth token for group deletion");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let email = get_email_from_token(auth_token).await?;
-
-    let user_id_query = r#"
-        SELECT id FROM users WHERE email = $1
-    "#;
-
-    let user_id = match tokio::time::timeout(
-        delete_timeout,
-        sqlx::query_scalar::<_, String>(user_id_query)
-            .bind(&email)
-            .fetch_one(&db),
-    )
-    .await
-    {
-        Ok(Ok(id)) => {
-            id
-        }
-        Ok(Err(e)) => {
-            tracing::error!("Database error while fetching user ID: {:?}", e);
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while fetching user ID: {:?}", elapsed);
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                delete_timeout
-            )));
-        }
-    };
 
     let verify_query = r#"
         SELECT id FROM groups WHERE id = $1 AND user_id = $2
@@ -626,7 +527,7 @@ pub async fn delete_group(
         tracing::warn!(
             "Group {} not found or user {} does not own it",
             group_id,
-            email
+            user_id
         );
         return Err(AppError::NotFound(format!(
             "Group '{}' not found",
@@ -800,9 +701,9 @@ pub async fn delete_group(
     }
 }
 
-#[tracing::instrument(name = "Get group by ID", skip(cookies, inner))]
+#[tracing::instrument(name = "Get group by ID", skip(inner))]
 pub async fn get_group_by_id(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<GetGroupResponse>, AppError> {
@@ -810,17 +711,6 @@ pub async fn get_group_by_id(
     let InnerState { db, redis_cache, .. } = inner.clone();
     let fetch_timeout = tokio::time::Duration::from_millis(5000);
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("Authentication failed: Missing auth token");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token.clone()).await?;
 
     let group_query = r#"
         SELECT DISTINCT g.*
@@ -891,11 +781,11 @@ pub async fn get_group_by_id(
 
 #[tracing::instrument(
     name = "Update existing group",
-    skip(cookies, inner, payload),
+    skip(inner, payload),
     fields(group_id = %group_id)
 )]
 pub async fn update_group(
-    cookies: Cookies,
+    AuthUser { user_id, email }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
     Json(payload): Json<UpdateGroupRequest>,
@@ -904,19 +794,6 @@ pub async fn update_group(
     let InnerState { db, .. } = inner;
     let update_timeout = tokio::time::Duration::from_millis(10000);
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("Authentication failed: Missing auth token for group update");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let email = get_email_from_token(auth_token.clone()).await?;
-
-    let user_id = get_user_id_from_token(auth_token.clone()).await?;
 
     let verify_query = r#"
         SELECT id
@@ -1076,7 +953,7 @@ pub async fn update_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{auth_cookies, fixtures};
+    use crate::test_support::{auth_user, fixtures};
 
     async fn count(pool: &sqlx::PgPool, sql: &'static str, id: &str) -> i64 {
         sqlx::query_scalar(sql).bind(id).fetch_one(pool).await.unwrap()
@@ -1114,7 +991,7 @@ mod tests {
             .await
             .unwrap();
 
-        let _ = delete_group(auth_cookies(&email, &owner), State(db.inner_state()), Path(root.clone()))
+        let _ = delete_group(auth_user(&email, &owner), State(db.inner_state()), Path(root.clone()))
             .await
             .expect("delete succeeds");
 
@@ -1137,16 +1014,9 @@ mod tests {
         let group = fixtures::group(p, &owner).await;
         fixtures::channel(p, &owner, &group).await;
 
-        let res = delete_group(auth_cookies(&intruder_email, &intruder), State(db.inner_state()), Path(group.clone())).await;
+        let res = delete_group(auth_user(&intruder_email, &intruder), State(db.inner_state()), Path(group.clone())).await;
         assert!(res.is_err());
         assert_eq!(count(p, "SELECT COUNT(*) FROM groups WHERE id = $1", &group).await, 1);
         assert_eq!(count(p, "SELECT COUNT(*) FROM channels WHERE group_id = $1", &group).await, 1);
-    }
-
-    #[tokio::test]
-    async fn delete_without_token_is_rejected() {
-        let db = crate::test_db!();
-        let res = delete_group(tower_cookies::Cookies::default(), State(db.inner_state()), Path("x".into())).await;
-        assert!(matches!(res, Err(AppError::Authentication(_))));
     }
 }

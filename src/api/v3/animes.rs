@@ -1,4 +1,5 @@
 use anyhow::Result;
+use crate::api::common::middleware::AuthUser;
 use axum::{
     extract::{Path, Query, State},
     Json,
@@ -7,11 +8,9 @@ use sea_orm::{
     ColumnTrait, EntityTrait, JoinType, Order,
     QueryFilter, QueryOrder, QuerySelect, RelationTrait, sea_query::Expr,
 };
-use tower_cookies::Cookies;
 
 use crate::{
     api::{
-        v1::user::get_user_id_from_token,
         v2::animes::{
             AnimePaginationParams, PaginatedAnimesResponse, PaginationInfo, UnifiedAnime,
         },
@@ -21,9 +20,9 @@ use crate::{
     InnerState,
 };
 
-#[tracing::instrument(name = "Get all animes", skip(cookies, inner))]
+#[tracing::instrument(name = "Get all animes", skip(inner))]
 pub async fn all_animes_v3(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<AnimePaginationParams>,
 ) -> Result<Json<PaginatedAnimesResponse>, AppError> {
@@ -33,16 +32,6 @@ pub async fn all_animes_v3(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(25).clamp(1, 100);
@@ -183,9 +172,9 @@ pub struct AnimeDetailResponse {
     pub launch_year: Option<i32>,
 }
 
-#[tracing::instrument(name = "Get anime by ID", skip(cookies, inner))]
+#[tracing::instrument(name = "Get anime by ID", skip(inner))]
 pub async fn get_anime_v3(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(id): Path<String>,
 ) -> Result<Json<AnimeDetailResponse>, AppError> {
@@ -195,16 +184,6 @@ pub async fn get_anime_v3(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let cache_key = redis_cache.user_key(&user_id, &format!("anime:{}", id)).await;
 

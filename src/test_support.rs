@@ -216,13 +216,9 @@ pub fn auth_token(email: &str, user_id: &str) -> String {
     crate::api::v1::login::generate_token(email, user_id).expect("token")
 }
 
-/// Cookies carrying a valid `auth-token` for `user_id`/`email`, signed with
-/// the test `PAS_TKN`.
-pub fn auth_cookies(email: &str, user_id: &str) -> tower_cookies::Cookies {
-    let token = auth_token(email, user_id);
-    let cookies = tower_cookies::Cookies::default();
-    cookies.add(tower_cookies::Cookie::new("auth-token", token));
-    cookies
+/// An authenticated caller, as the `AuthUser` extractor would produce it.
+pub fn auth_user(email: &str, user_id: &str) -> crate::api::common::middleware::AuthUser {
+    crate::api::common::middleware::AuthUser { user_id: user_id.into(), email: email.into() }
 }
 
 /// Skip the current test when no throwaway database is configured.

@@ -3,6 +3,7 @@ use axum::{
     response::{IntoResponse, Redirect},
     Json,
 };
+use crate::api::common::middleware::AuthUser;
 use axum::http::HeaderMap;
 use chrono::{Duration, Utc};
 
@@ -257,35 +258,14 @@ async fn fetch_refresh_token(db: &sqlx::PgPool, email: &str) -> Result<RefreshTo
     Ok(RefreshToken::new(refresh_token))
 }
 
-#[tracing::instrument(name = "Check Google session", skip(inner, cookies))]
+#[tracing::instrument(name = "Check Google session", skip(inner))]
 pub async fn check_google_session(
     State(inner): State<InnerState>,
-    cookies: Cookies,
+    AuthUser { email, .. }: AuthUser,
 ) -> Result<Json<ApiResponse<SocialLoginSessionStatus>>, AppError> {
 
     let InnerState { db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.clone().is_empty() {
-        tracing::warn!("No auth token found in cookies");
-        return Err(AppError::Validation(String::from("No auth token found")));
-    }
-
-    let email = get_email_from_token(auth_token).await;
-
-    let email = match email {
-        Ok(email) => {
-            email
-        }
-        Err(e) => {
-            tracing::error!("Failed to extract email from token: {:?}", e);
-            return Err(AppError::Validation(String::from("Invalid auth token")));
-        }
-    };
 
     let session: Option<Session> = sqlx::query_as::<_, Session>(
         "SELECT expires_at FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'google'",
@@ -315,22 +295,14 @@ pub async fn check_google_session(
     })))
 }
 
-#[tracing::instrument(name = "Disconnect Google session", skip(inner, cookies))]
+#[tracing::instrument(name = "Disconnect Google session", skip(inner))]
 pub async fn disconnect_google(
     State(inner): State<InnerState>,
-    cookies: Cookies,
+    AuthUser { email, .. }: AuthUser,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
 
     let InnerState { db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token").map(|cookie| cookie.value().to_string())
-        .ok_or_else(|| {
-            tracing::warn!("No auth token found in cookies");
-            AppError::Authentication(anyhow::anyhow!("No authentication token"))
-        })?;
-
-    let email = get_email_from_token(auth_token).await?;
 
     sqlx::query(
         "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'google'",
@@ -363,32 +335,11 @@ pub async fn google_login(
     ))
 }
 
-#[tracing::instrument(name = "Get user email from token", skip(cookies))]
+#[tracing::instrument(name = "Get user email from token")]
 pub async fn me(
-    cookies: Cookies,
+    AuthUser { email, .. }: AuthUser,
 ) -> Result<Json<Value>, AppError> {
-
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("No auth token found in cookies");
-        return Err(AppError::Validation(String::from("No auth token found")));
-    }
-
-    let email = get_email_from_token(auth_token).await;
-
-    match email {
-        Ok(email) => {
-            Ok(Json(json!({ "email": email })))
-        }
-        Err(e) => {
-            tracing::error!("Failed to extract email from token: {:?}", e);
-            Err(AppError::Validation(String::from("Invalid auth token")))
-        }
-    }
+    Ok(Json(json!({ "email": email })))
 }
 
 #[cfg(test)]

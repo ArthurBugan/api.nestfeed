@@ -1,10 +1,10 @@
 use axum::{extract::State, Json};
+use crate::api::common::middleware::AuthUser;
 use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
-use tower_cookies::Cookies;
 
 use crate::{
-    api::v1::auth::renew_token, errors::AppError, api::v1::user::{get_email_from_token}, InnerState
+    api::v1::auth::renew_token, errors::AppError, InnerState
 };
 
 use serde::{Deserialize, Serialize};
@@ -78,9 +78,9 @@ pub struct PageInfo {
     pub results_per_page: i64,
 }
 
-#[tracing::instrument(name = "Sync channels from YouTube API", skip(cookies, inner))]
+#[tracing::instrument(name = "Sync channels from YouTube API", skip(inner))]
 pub async fn sync_channels_from_youtube(
-    cookies: Cookies,
+    AuthUser { user_id, email }: AuthUser,
     State(inner): State<InnerState>,
 ) -> Result<Json<Value>, AppError> {
     let InnerState {
@@ -90,18 +90,6 @@ pub async fn sync_channels_from_youtube(
         ..
     } = &inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("No auth token found in cookies");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing auth token")));
-    }
-
-    let user_id = crate::api::v1::user::get_user_id_from_token(auth_token.clone()).await?;
-    let email = get_email_from_token(auth_token).await?;
 
     let bearer = sqlx::query(
         "SELECT * FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) and provider = 'google'",

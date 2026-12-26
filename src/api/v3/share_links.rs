@@ -1,4 +1,5 @@
 use anyhow::Result;
+use crate::api::common::middleware::AuthUser;
 use axum::{
     extract::{Path, Query, State},
     Json,
@@ -9,13 +10,11 @@ use sea_orm::{
     JoinType, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set,
 };
 use serde::{Deserialize, Serialize};
-use tower_cookies::Cookies;
 use uuid::Uuid;
 
 use crate::{
     api::{
         common::{ApiResponse, PaginatedResponse, PaginationInfo},
-        v1::user::get_user_id_from_token,
         v3::entities::{group_members, groups, share_links},
     },
     errors::AppError,
@@ -70,24 +69,14 @@ pub struct ListShareLinksParams {
     pub search: Option<String>,
 }
 
-#[tracing::instrument(name = "List share links for user", skip(cookies, inner))]
+#[tracing::instrument(name = "List share links for user", skip(inner))]
 pub async fn list_share_links(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<ListShareLinksParams>,
 ) -> Result<Json<PaginatedResponse<ShareLinkResponse>>, AppError> {
     let InnerState { sea_db, redis_cache, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
@@ -191,24 +180,14 @@ pub async fn list_share_links(
     Ok(Json(response))
 }
 
-#[tracing::instrument(name = "Create share link", skip(cookies, inner, payload))]
+#[tracing::instrument(name = "Create share link", skip(inner, payload))]
 pub async fn create_share_link(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Json(payload): Json<CreateShareLinkRequest>,
 ) -> Result<Json<ApiResponse<ShareLinkResponse>>, AppError> {
     let InnerState { sea_db, redis_cache, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let permission = check_group_permission(&sea_db, &payload.group_id, &user_id).await?;
 
@@ -260,25 +239,15 @@ pub async fn create_share_link(
     Ok(Json(ApiResponse::success(share_link_with_group)))
 }
 
-#[tracing::instrument(name = "Update share link", skip(cookies, inner, payload))]
+#[tracing::instrument(name = "Update share link", skip(inner, payload))]
 pub async fn update_share_link(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(share_link_id): Path<String>,
     Json(payload): Json<UpdateShareLinkRequest>,
 ) -> Result<Json<ApiResponse<ShareLinkResponse>>, AppError> {
     let InnerState { sea_db, redis_cache, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let existing = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(share_link_id.clone()))
@@ -347,24 +316,14 @@ pub async fn update_share_link(
     Ok(Json(ApiResponse::success(updated_share_link)))
 }
 
-#[tracing::instrument(name = "Delete share link", skip(cookies, inner))]
+#[tracing::instrument(name = "Delete share link", skip(inner))]
 pub async fn delete_share_link(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(share_link_id): Path<String>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
     let InnerState { sea_db, redis_cache, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
 
     let existing = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(share_link_id.clone()))
