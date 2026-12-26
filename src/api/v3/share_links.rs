@@ -129,8 +129,7 @@ pub async fn list_share_links(
         .column(share_links::Column::Id)
         .distinct()
         .count(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let total_result = total_result_u64.try_into().unwrap();
     let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
@@ -169,8 +168,7 @@ pub async fn list_share_links(
     let share_links_result: Vec<ShareLinkResponse> = data_q
         .into_model::<ShareLinkResponse>()
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let response = PaginatedResponse {
         data: share_links_result,
@@ -225,10 +223,7 @@ pub async fn create_share_link(
         expires_at: Set(payload.expires_at),
     };
 
-    new_share_link
-        .insert(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+    new_share_link.insert(&sea_db).await?;
 
     let share_link_with_group = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(id.clone()))
@@ -245,8 +240,7 @@ pub async fn create_share_link(
         .column_as(groups::Column::Icon, "group_icon")
         .into_model::<ShareLinkResponse>()
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound("Failed to retrieve created share link".to_string()))?;
 
     redis_cache.invalidate_user(&user_id).await;
@@ -281,8 +275,7 @@ pub async fn update_share_link(
                 ),
         )
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let share_link = match existing {
         Some(sl) => sl,
@@ -308,7 +301,7 @@ pub async fn update_share_link(
         active.expires_at = Set(Some(expires_at));
     }
 
-    active.update(&sea_db).await.map_err(AppError::SeaORM)?;
+    active.update(&sea_db).await?;
 
     let updated_share_link = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(share_link_id.clone()))
@@ -325,8 +318,7 @@ pub async fn update_share_link(
         .column_as(groups::Column::Icon, "group_icon")
         .into_model::<ShareLinkResponse>()
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound("Failed to retrieve updated share link".to_string()))?;
 
     redis_cache.invalidate_user(&user_id).await;
@@ -360,8 +352,7 @@ pub async fn delete_share_link(
                 ),
         )
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     if existing.is_none() {
         return Err(AppError::Permission(anyhow::anyhow!(
@@ -372,8 +363,7 @@ pub async fn delete_share_link(
     let result = share_links::Entity::delete_many()
         .filter(share_links::Column::Id.eq(share_link_id.clone()))
         .exec(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     if result.rows_affected == 0 {
         return Err(AppError::NotFound(format!(
@@ -399,8 +389,7 @@ pub async fn check_group_permission(
         .filter(groups::Column::Id.eq(group_id))
         .filter(groups::Column::UserId.eq(user_id))
         .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .is_some();
 
     if is_owner {
@@ -412,8 +401,7 @@ pub async fn check_group_permission(
         .filter(group_members::Column::UserId.eq(user_id))
         .filter(group_members::Column::Role.is_in(["admin"]))
         .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .is_some();
 
     if is_admin {
@@ -425,8 +413,7 @@ pub async fn check_group_permission(
         .filter(group_members::Column::UserId.eq(user_id))
         .filter(group_members::Column::Role.is_in(["editor"]))
         .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .is_some();
 
     if is_editor {
@@ -437,8 +424,7 @@ pub async fn check_group_permission(
         .filter(group_members::Column::GroupId.eq(group_id))
         .filter(group_members::Column::UserId.eq(user_id))
         .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .is_some();
 
     if is_member {

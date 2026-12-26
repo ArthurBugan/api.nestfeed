@@ -92,10 +92,7 @@ pub async fn all_animes_v3(
             q = q.filter(channels::Column::Name.ilike(pattern));
         }
 
-        q.into_model::<UnifiedAnime>()
-            .all(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
+        q.into_model::<UnifiedAnime>().all(&sea_db).await?
     };
 
     let crunchy_animes: Vec<UnifiedAnime> = {
@@ -127,10 +124,7 @@ pub async fn all_animes_v3(
             q = q.filter(crunchyroll_channels::Column::Title.ilike(pattern));
         }
 
-        q.into_model::<UnifiedAnime>()
-            .all(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
+        q.into_model::<UnifiedAnime>().all(&sea_db).await?
     };
 
     let mut combined = Vec::with_capacity(user_animes.len() + crunchy_animes.len());
@@ -231,8 +225,7 @@ pub async fn get_anime_v3(
         .expr_as(Expr::cust("NULL"), "launch_year")
         .into_model::<AnimeDetailResponse>()
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
     {
         let response = AnimeDetailResponse {
             id: anime.id.clone(),
@@ -272,8 +265,7 @@ pub async fn get_anime_v3(
         .column(crunchyroll_channels::Column::LaunchYear)
         .into_model::<AnimeDetailResponse>()
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
     {
         let response = AnimeDetailResponse {
             id: anime.id.clone(),

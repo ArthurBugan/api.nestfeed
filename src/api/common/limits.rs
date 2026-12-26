@@ -29,12 +29,7 @@ pub async fn get_active_plan_limits(
     )
     .bind(user_id)
     .fetch_optional(db)
-    .await
-    .map_err(|e| {
-        AppError::Database(
-            anyhow::Error::from(e).context("Failed to fetch subscription plan limits"),
-        )
-    })?;
+    .await?;
 
     match plan {
         Some(p) => Ok(p),
@@ -53,10 +48,7 @@ pub async fn get_usage_counts(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channels WHERE user_id = $1")
             .bind(user_id)
             .fetch_one(db)
-            .await
-            .map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to count channels"))
-            })?;
+            .await?;
 
     let channels_in_group = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM channels WHERE user_id = $1 AND group_id = $2",
@@ -64,19 +56,13 @@ pub async fn get_usage_counts(
     .bind(user_id)
     .bind(group_id)
     .fetch_one(db)
-    .await
-    .map_err(|e| {
-        AppError::Database(anyhow::Error::from(e).context("Failed to count channels in group"))
-    })?;
+    .await?;
 
     let groups_total =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM groups WHERE user_id = $1")
             .bind(user_id)
             .fetch_one(db)
-            .await
-            .map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to count groups"))
-            })?;
+            .await?;
 
     tracing::info!(
         "Channels total: {}, channels in group: {}, groups total: {}",
@@ -139,10 +125,7 @@ pub async fn enforce_group_creation_limit(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM groups WHERE user_id = $1")
             .bind(user_id)
             .fetch_one(db)
-            .await
-            .map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to count groups"))
-            })?;
+            .await?;
 
     if groups_total >= plan.max_groups as i64 {
         return Err(AppError::Permission(anyhow::anyhow!(
@@ -170,10 +153,7 @@ pub async fn enforce_group_sharing_allowed(
     )
     .bind(user_id)
     .fetch_optional(db)
-    .await
-    .map_err(|e| {
-        AppError::Database(anyhow::Error::from(e).context("Failed to fetch subscription plan name"))
-    })?;
+    .await?;
 
     match plan_name {
         Some(name) => {

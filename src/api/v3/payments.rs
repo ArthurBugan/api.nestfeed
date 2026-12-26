@@ -309,14 +309,13 @@ async fn activate_subscription_from_dodo_webhook(
     );
 
     let db = &inner.sea_db;
-    let txn = db.begin().await.map_err(AppError::SeaORM)?;
+    let txn = db.begin().await?;
 
     // 1. Find user
     let user = match users::Entity::find()
         .filter(users::Column::Id.eq(user_id))
         .one(&txn)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
     {
         Some(u) => u,
         None => {
@@ -332,8 +331,7 @@ async fn activate_subscription_from_dodo_webhook(
     let subscription_plan = match subscription_plans::Entity::find()
         .filter(subscription_plans::Column::Name.eq(db_plan_name))
         .one(&txn)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
     {
         Some(p) => p,
         None => {
@@ -358,15 +356,14 @@ async fn activate_subscription_from_dodo_webhook(
                 .eq(payload.data.subscription_id.clone()),
         )
         .one(&txn)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
     {
         let mut row: subscription_plans_users::ActiveModel = existing.into();
         row.subscription_plan_id = Set(subscription_plan.id);
         row.ended_at = Set(Some(ends_at));
         row.updated_at = Set(Some(Utc::now().fixed_offset()));
-        row.update(&txn).await.map_err(AppError::SeaORM)?;
-        txn.commit().await.map_err(AppError::SeaORM)?;
+        row.update(&txn).await?;
+        txn.commit().await?;
         return Ok(());
     }
 
@@ -380,8 +377,7 @@ async fn activate_subscription_from_dodo_webhook(
                 .add(subscription_plans_users::Column::EndedAt.gt(now)),
         )
         .all(&txn)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     // End all existing active subscriptions
     for existing_sub in existing_subscriptions {
@@ -393,7 +389,7 @@ async fn activate_subscription_from_dodo_webhook(
         let mut active_model: subscription_plans_users::ActiveModel = existing_sub.into();
         active_model.ended_at = Set(Some(Utc::now().fixed_offset()));
 
-        active_model.update(&txn).await.map_err(AppError::SeaORM)?;
+        active_model.update(&txn).await?;
     }
 
     // 4. Create new subscription_plans_users entry
@@ -414,12 +410,9 @@ async fn activate_subscription_from_dodo_webhook(
         ..Default::default()
     };
 
-    new_subscription_user
-        .insert(&txn)
-        .await
-        .map_err(AppError::SeaORM)?;
+    new_subscription_user.insert(&txn).await?;
 
-    txn.commit().await.map_err(AppError::SeaORM)?;
+    txn.commit().await?;
 
     Ok(())
 }
@@ -528,14 +521,13 @@ pub async fn handle_dodo_subscription_webhook(
                     if let Some(existing_sub) = subscription_plans_users::Entity::find()
                         .filter(subscription_plans_users::Column::ExternalSubscriptionId.eq(sub_id))
                         .one(db)
-                        .await
-                        .map_err(AppError::SeaORM)?
+                        .await?
                     {
                         if existing_sub.external_customer_id.is_none() {
                             let mut active_model: subscription_plans_users::ActiveModel =
                                 existing_sub.into();
                             active_model.external_customer_id = Set(Some(cus_id.to_string()));
-                            active_model.update(db).await.map_err(AppError::SeaORM)?;
+                            active_model.update(db).await?;
                         }
                     } else {
                         let user_id = data
@@ -563,8 +555,7 @@ pub async fn handle_dodo_subscription_webhook(
                             let user = crate::api::v3::entities::users::Entity::find()
                                 .filter(crate::api::v3::entities::users::Column::Id.eq(uid))
                                 .one(db)
-                                .await
-                                .map_err(AppError::SeaORM)?
+                                .await?
                                 .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
                             let plan = crate::api::v3::entities::subscription_plans::Entity::find()
@@ -573,8 +564,7 @@ pub async fn handle_dodo_subscription_webhook(
                                         .eq(db_plan_name),
                                 )
                                 .one(db)
-                                .await
-                                .map_err(AppError::SeaORM)?
+                                .await?
                                 .ok_or_else(|| AppError::NotFound("Plan not found".to_string()))?;
 
                             let created_at_str = data
@@ -596,7 +586,7 @@ pub async fn handle_dodo_subscription_webhook(
                                 ..Default::default()
                             };
 
-                            new_sub.insert(db).await.map_err(AppError::SeaORM)?;
+                            new_sub.insert(db).await?;
                         }
                     }
                 }
@@ -625,8 +615,7 @@ pub async fn cancel_subscription(
         .filter(subscription_plans_users::Column::UserId.eq(user_id.clone()))
         .filter(subscription_plans_users::Column::EndedAt.is_null())
         .all(db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     if active_subscriptions.is_empty() {
         return Ok(Json(ApiResponse::success(
@@ -728,7 +717,7 @@ pub async fn cancel_subscription(
 
         let mut active_model: subscription_plans_users::ActiveModel = subscription.into();
         active_model.ended_at = Set(Some(expires_at_date));
-        active_model.update(db).await.map_err(AppError::SeaORM)?;
+        active_model.update(db).await?;
     }
 
     Ok(Json(ApiResponse::success(

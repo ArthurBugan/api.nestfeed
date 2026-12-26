@@ -68,11 +68,7 @@ pub async fn create_user(
     let existing_user_check = sqlx::query_as::<_, User>(r#"SELECT * FROM users WHERE email = $1"#)
         .bind(&user.email)
         .fetch_optional(&mut **transaction)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to check for existing user: {}", e);
-            AppError::Database(anyhow::Error::from(e).context("Failed to check for existing user"))
-        })?;
+        .await?;
 
     if existing_user_check.is_some() {
         tracing::warn!(
@@ -141,11 +137,7 @@ pub async fn create_user(
         now
     )
     .execute(&mut **transaction)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to assign default subscription to new user: {}", e);
-        AppError::Database(anyhow::Error::from(e).context("Failed to assign default subscription"))
-    })?;
+    .await?;
 
     Ok(uuid)
 }
@@ -156,10 +148,7 @@ pub async fn get_stored_credentials(email: &str, pool: &PgPool) -> Result<User, 
     let row = sqlx::query_as::<_, User>(r#"SELECT * FROM users WHERE email = $1"#)
         .bind(email)
         .fetch_one(pool)
-        .await
-        .map_err(|e| {
-            AppError::Database(anyhow::Error::from(e).context("Failed to get stored credentials"))
-        })?;
+        .await?;
 
     Ok(row)
 }
@@ -173,12 +162,7 @@ pub async fn get_confirmation_token_from_user(
     let id = sqlx::query_as::<_, User>(r#" SELECT * FROM users WHERE confirmation_token = $1"#)
         .bind(confirmation_token)
         .fetch_one(pool)
-        .await
-        .map_err(|e| {
-            AppError::Database(
-                anyhow::Error::from(e).context("Failed to get confirmation token from user"),
-            )
-        })?
+        .await?
         .id
         .ok_or_else(|| {
             AppError::NotFound("User ID not found for confirmation token".to_string())
@@ -201,12 +185,7 @@ pub async fn get_password_confirmation_token_from_user(
     )
     .bind(confirmation_token)
     .fetch_one(pool)
-    .await
-    .map_err(|e| {
-        AppError::Database(
-            anyhow::Error::from(e).context("Failed to get password confirmation token"),
-        )
-    })?
+    .await?
     .id
     .ok_or_else(|| {
         AppError::NotFound("User ID not found for password recovery token".to_string())
@@ -257,10 +236,7 @@ pub async fn delete_account(
 
     sqlx::query!("DELETE FROM channels WHERE user_id = $1", &user_id)
         .execute(&db)
-        .await
-        .map_err(|e| {
-            AppError::Database(anyhow::Error::from(e).context("Failed to delete channels"))
-        })?;
+        .await?;
 
     sqlx::query!(
         r#"
@@ -272,50 +248,30 @@ pub async fn delete_account(
         user_id
     )
     .execute(&db)
-    .await
-    .map_err(|e| {
-        AppError::Database(
-            anyhow::Error::from(e).context("Failed to delete share_links for user's groups"),
-        )
-    })?;
+    .await?;
 
     sqlx::query!("DELETE FROM groups WHERE user_id = $1", &user_id)
         .execute(&db)
-        .await
-        .map_err(|e| {
-            AppError::Database(anyhow::Error::from(e).context("Failed to delete groups"))
-        })?;
+        .await?;
 
     sqlx::query!("DELETE FROM youtube_channels WHERE user_id = $1", &user_id)
         .execute(&db)
-        .await
-        .map_err(|e| {
-            AppError::Database(anyhow::Error::from(e).context("Failed to delete youtube_channels"))
-        })?;
+        .await?;
 
     sqlx::query!(
         "DELETE FROM subscription_plans_users WHERE user_id = $1",
         &user_id
     )
     .execute(&db)
-    .await
-    .map_err(|e| {
-        AppError::Database(
-            anyhow::Error::from(e).context("Failed to delete subscription_plans_users"),
-        )
-    })?;
+    .await?;
 
     sqlx::query!("DELETE FROM sessions WHERE user_id = $1", &user_id)
         .execute(&db)
-        .await
-        .map_err(|e| {
-            AppError::Database(anyhow::Error::from(e).context("Failed to delete sessions"))
-        })?;
+        .await?;
 
     sqlx::query!("DELETE FROM users WHERE id = $1", &user_id)
         .execute(&db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete user")))?;
+        .await?;
 
     redis_cache.invalidate_user(&user_id).await;
 
@@ -346,8 +302,7 @@ pub async fn update_password(
         user_id
     )
     .execute(&db)
-    .await
-    .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to update password")))?;
+    .await?;
 
     Ok(Json(json!({ "success": "true" })))
 }

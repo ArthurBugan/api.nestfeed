@@ -118,13 +118,9 @@ pub async fn discord_callback(
                 encrypted_password: None,
                 ..Default::default()
             };
-            let mut transaction = db.begin().await.map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to start transaction"))
-            })?;
+            let mut transaction = db.begin().await?;
             let id = create_user(&mut transaction, new_user).await?;
-            transaction.commit().await.map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to commit transaction"))
-            })?;
+            transaction.commit().await?;
             id
         }
         Err(e) => return Err(e),
@@ -214,11 +210,7 @@ pub async fn check_discord_session(
     )
     .bind(&email)
     .fetch_optional(&db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to query session: {:?}", e);
-        AppError::Database(anyhow::Error::new(e).context("SQLx operation failed"))
-    })?;
+    .await?;
 
     match session {
         Some(session) => {
@@ -257,11 +249,7 @@ pub async fn disconnect_discord(
     )
     .bind(&email)
     .execute(&db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to delete Discord session: {:?}", e);
-        AppError::Database(anyhow::Error::new(e).context("SQLx operation failed"))
-    })?;
+    .await?;
 
     tracing::info!("Discord session disconnected for user: {}", email);
     Ok(Json(ApiResponse::success(

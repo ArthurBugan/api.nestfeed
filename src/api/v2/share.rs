@@ -251,11 +251,7 @@ async fn copy_channels_for_group(
             channel.content_type,
         )
         .execute(db)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to copy channel: {:?}", e);
-            AppError::Database(anyhow::Error::from(e).context("Failed to copy channel"))
-        })?;
+        .await?;
     }
     Ok(())
 }
@@ -291,11 +287,7 @@ fn copy_group_recursive(
     .bind(original_group.nesting_level)
     .bind(original_group.display_order)
     .fetch_one(&db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to create new group recursively: {:?}", e);
-        AppError::Database(anyhow::Error::from(e).context("Failed to copy group"))
-    })?;
+    .await?;
 
         let original_channels_for_copy = sqlx::query_as::<_, ChannelWithGroup>(
         "SELECT c.*, g.name as group_name, g.icon as group_icon FROM channels c INNER JOIN users u ON u.id = c.user_id LEFT JOIN groups g ON g.id = c.group_id WHERE u.id = $1 AND c.group_id = $2 ORDER BY c.created_at DESC"
@@ -303,11 +295,7 @@ fn copy_group_recursive(
     .bind(&user_id)
     .bind(&original_group.id)
     .fetch_all(&db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to fetch channels for original group in recursive copy: {:?}", e);
-        AppError::Database(anyhow::Error::from(e).context("Failed to copy channels"))
-    })?;
+    .await?;
 
         // Copy channels for this new group
         if let Err(e) = copy_channels_for_group(
@@ -334,11 +322,7 @@ fn copy_group_recursive(
         .bind(&original_group.id)
         .bind(&user_id)
         .fetch_all(&db)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to fetch child groups recursively: {:?}", e);
-            AppError::Database(anyhow::Error::from(e).context("Failed to copy child groups"))
-        })?;
+        .await?;
 
         for child_group in child_groups {
             copy_group_recursive(

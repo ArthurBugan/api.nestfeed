@@ -15,7 +15,7 @@ pub enum AppError {
     Database(#[source] anyhow::Error),
 
     #[error("SeaORM error: {0}")]
-    SeaORM(#[source] sea_orm::DbErr),
+    SeaORM(#[from] sea_orm::DbErr),
 
     #[error("Validation error: {0}")]
     Validation(String),

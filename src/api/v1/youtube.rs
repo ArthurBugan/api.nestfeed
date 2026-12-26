@@ -93,11 +93,7 @@ pub async fn sync_channels_from_youtube(
     )
     .bind(email.clone())
     .fetch_one(&db.clone())
-    .await
-    .map_err(|e| {
-        tracing::error!("Database error while fetching session for user {}: {:?}", email, e);
-        AppError::Database(anyhow::Error::new(e).context("SQLx operation failed"))
-    })?;
+    .await?;
 
     let expires_at: DateTime<Utc> = bearer.get("expires_at");
 
@@ -111,11 +107,7 @@ pub async fn sync_channels_from_youtube(
     )
     .bind(&email)
     .fetch_one(db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Database error while fetching updated session for user {}: {:?}", email, e);
-        AppError::Database(anyhow::Error::new(e).context("SQLx operation failed"))
-    })?;
+    .await?;
 
     let session_id: String = bearer.get("session_id");
 

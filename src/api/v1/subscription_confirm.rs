@@ -29,11 +29,7 @@ pub async fn confirm_subscriber(pool: &PgPool, subscriber_id: String) -> Result<
     let user = sqlx::query_as::<_, User>(r#"UPDATE users SET email_confirmed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1 returning *"#)
         .bind(&subscriber_id)
         .fetch_one(pool)
-        .await
-        .map_err(|e| {
-            tracing::error!("Database error while confirming subscriber {}: {:?}", subscriber_id, e);
-            AppError::Database(anyhow::Error::from(e).context("Failed to confirm subscriber"))
-        })?;
+        .await?;
 
     let user_id = user.id.ok_or_else(|| {
         tracing::error!(

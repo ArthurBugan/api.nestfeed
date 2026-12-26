@@ -56,8 +56,7 @@ pub async fn get_invoice_history(
         .filter(subscription_plans_users::Column::UserId.eq(user_id.clone()))
         .filter(subscription_plans_users::Column::EndedAt.is_null())
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let customer_id = active_sub
         .as_ref()

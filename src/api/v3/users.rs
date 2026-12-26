@@ -54,8 +54,7 @@ pub async fn me(
     let user = match users::Entity::find()
         .filter(users::Column::Id.eq(user_id.clone()))
         .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
     {
         Some(u) => u,
         None => {
@@ -95,8 +94,7 @@ pub async fn me(
         .filter(subscription_plans_users::Column::UserId.eq(user_id))
         .find_also_related(subscription_plans::Entity)
         .all(db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let current = subscription_plans_users.into_iter().find(|(sub_user, _)| {
         sub_user

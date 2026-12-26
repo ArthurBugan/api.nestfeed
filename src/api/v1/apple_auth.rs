@@ -121,13 +121,9 @@ pub async fn apple_callback(
                 encrypted_password: None,
                 ..Default::default()
             };
-            let mut transaction = db.begin().await.map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to start transaction"))
-            })?;
+            let mut transaction = db.begin().await?;
             let id = create_user(&mut transaction, new_user).await?;
-            transaction.commit().await.map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to commit transaction"))
-            })?;
+            transaction.commit().await?;
             id
         }
         Err(e) => return Err(e),
@@ -225,13 +221,9 @@ pub async fn apple_mobile_auth(
                 encrypted_password: None,
                 ..Default::default()
             };
-            let mut transaction = db.begin().await.map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to start transaction"))
-            })?;
+            let mut transaction = db.begin().await?;
             let id = create_user(&mut transaction, new_user).await?;
-            transaction.commit().await.map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to commit transaction"))
-            })?;
+            transaction.commit().await?;
             id
         }
         Err(e) => return Err(e),

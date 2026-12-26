@@ -124,13 +124,9 @@ pub async fn google_callback(
                 encrypted_password: None,
                 ..Default::default()
             };
-            let mut transaction = db.begin().await.map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to start transaction"))
-            })?;
+            let mut transaction = db.begin().await?;
             let id = create_user(&mut transaction, new_user).await?;
-            transaction.commit().await.map_err(|e| {
-                AppError::Database(anyhow::Error::from(e).context("Failed to commit transaction"))
-            })?;
+            transaction.commit().await?;
             id
         }
         Err(e) => return Err(e),
@@ -251,11 +247,7 @@ async fn fetch_refresh_token(db: &sqlx::PgPool, email: &str) -> Result<RefreshTo
     let refresh_token: String = sqlx::query("SELECT refresh_token FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'google'")
       .bind(email)
       .fetch_one(db)
-      .await
-      .map_err(|e| {
-          tracing::error!("Failed to fetch refresh token: {:?}", e);
-          AppError::Database(anyhow::Error::new(e).context("SQLx operation failed"))
-      })?
+      .await?
       .get("refresh_token");
 
     if refresh_token.trim().is_empty() {
@@ -280,11 +272,7 @@ pub async fn check_google_session(
     )
     .bind(&email)
     .fetch_optional(&db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to query session: {:?}", e);
-        AppError::Database(anyhow::Error::new(e).context("SQLx operation failed"))
-    })?;
+    .await?;
 
     if session.is_none() {
         tracing::info!("No Google session found for user: {}", email);
@@ -315,11 +303,7 @@ pub async fn disconnect_google(
     )
     .bind(&email)
     .execute(&db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to delete Google session: {:?}", e);
-        AppError::Database(anyhow::Error::new(e).context("SQLx operation failed"))
-    })?;
+    .await?;
 
     tracing::info!("Google session disconnected for user: {}", email);
     Ok(Json(ApiResponse::success(

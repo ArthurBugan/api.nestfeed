@@ -69,7 +69,7 @@ pub async fn patch_channels_batch(
     .await?;
 
     // Start transaction for atomic operations
-    let txn = sea_db.begin().await.map_err(AppError::SeaORM)?;
+    let txn = sea_db.begin().await?;
 
     // Step 1: Delete missing channels (single batch delete)
     delete_missing_channels_by_group_id_txn(&txn, &group_id, &user_id, &incoming_ids).await?;
@@ -83,8 +83,7 @@ pub async fn patch_channels_batch(
         .filter(channels::Column::UserId.eq(&user_id))
         .into_tuple()
         .all(&txn)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let existing_ids_set: HashSet<String> = existing_channels.into_iter().collect();
 
@@ -120,8 +119,7 @@ pub async fn patch_channels_batch(
             .filter(channels::Column::GroupId.eq(&group_id))
             .filter(channels::Column::UserId.eq(&user_id))
             .exec(&txn)
-            .await
-            .map_err(AppError::SeaORM)?;
+            .await?;
     }
 
     if !new_channels_to_insert.clone().is_empty() {
@@ -149,11 +147,10 @@ pub async fn patch_channels_batch(
 
         channels::Entity::insert_many(new_active_models)
             .exec(&txn)
-            .await
-            .map_err(AppError::SeaORM)?;
+            .await?;
     }
 
-    txn.commit().await.map_err(AppError::SeaORM)?;
+    txn.commit().await?;
 
     // Step 7: Fetch all updated channels in a single query
     let updated_channels: Vec<ChannelWithGroup> = channels::Entity::find()
@@ -167,8 +164,7 @@ pub async fn patch_channels_batch(
         .column_as(groups::Column::Icon, "group_icon")
         .into_model::<ChannelWithGroup>()
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     redis_cache.invalidate_user(&user_id).await;
 
@@ -192,8 +188,7 @@ async fn delete_missing_channels_by_group_id_txn(
         .filter(channels::Column::UserId.eq(user_id))
         .into_tuple()
         .all(txn)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let incoming: HashSet<&String> = incoming_channel_ids.iter().collect();
 
@@ -207,8 +202,7 @@ async fn delete_missing_channels_by_group_id_txn(
             .filter(channels::Column::Id.is_in(to_delete))
             .filter(channels::Column::GroupId.eq(group_id))
             .exec(txn)
-            .await
-            .map_err(AppError::SeaORM)?;
+            .await?;
     }
 
     Ok(())
@@ -224,8 +218,7 @@ pub async fn check_group_channel_permission(
         .filter(groups::Column::Id.eq(group_id))
         .filter(groups::Column::UserId.eq(user_id))
         .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .is_some();
 
     if is_owner {
@@ -238,8 +231,7 @@ pub async fn check_group_channel_permission(
         .filter(group_members::Column::UserId.eq(user_id))
         .filter(group_members::Column::Role.is_in(["editor", "admin"]))
         .one(db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     match member_record {
         Some(record) => match record.role.as_str() {

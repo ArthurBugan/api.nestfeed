@@ -112,8 +112,7 @@ pub async fn all_websites_v3(
     let websites: Vec<WebsiteChannel> = channels_q
         .into_model::<WebsiteChannel>()
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let total_count = websites.len() as i64;
     let start = offset as usize;

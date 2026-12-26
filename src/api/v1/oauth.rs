@@ -458,10 +458,7 @@ async fn get_or_create_user(
     let user = sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE email = $1")
         .bind(email)
         .fetch_optional(db)
-        .await
-        .map_err(|e| {
-            AppError::Database(anyhow::Error::from(e).context("Failed to fetch user by email"))
-        })?;
+        .await?;
 
     if let Some(user_id) = user {
         return Ok(user_id);
@@ -478,8 +475,7 @@ async fn get_or_create_user(
         email
     )
     .execute(db)
-    .await
-    .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to create user")))?;
+    .await?;
 
     Ok(user_id)
 }

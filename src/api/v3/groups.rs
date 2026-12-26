@@ -102,8 +102,7 @@ pub async fn all_groups_v3(
         .column(groups::Column::Id)
         .distinct()
         .count(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let total_result = total_result_u64.try_into().unwrap();
     let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
@@ -162,8 +161,7 @@ pub async fn all_groups_v3(
     let rows: Vec<GroupWithCountRow> = data_q
         .into_model::<GroupWithCountRow>()
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let out: Vec<Group> = rows
         .into_iter()
@@ -234,8 +232,7 @@ pub async fn create_channel_in_group(
             .filter(channels::Column::Id.eq(&channel_id))
             .filter(channels::Column::UserId.eq(&user_id))
             .one(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?;
+            .await?;
 
         // A channel that already exists stays in its current group.
         existing_channel.map(|c| c.group_id).unwrap_or(group_id)
@@ -246,8 +243,7 @@ pub async fn create_channel_in_group(
     let group = groups::Entity::find()
         .filter(groups::Column::Id.eq(&target_group_id))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound(format!("Group {} not found", target_group_id)))?;
 
     let has_access = group.user_id == user_id || {
@@ -255,8 +251,7 @@ pub async fn create_channel_in_group(
             .filter(group_members::Column::GroupId.eq(&target_group_id))
             .filter(group_members::Column::UserId.eq(&user_id))
             .one(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
+            .await?
             .is_some()
     };
 
@@ -287,10 +282,7 @@ pub async fn create_channel_in_group(
         content_type: Set(Some(content_type)),
     };
 
-    let channel = new_channel
-        .insert(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+    let channel = new_channel.insert(&sea_db).await?;
     redis_cache.invalidate_user(&user_id).await;
 
     let channel_with_group = channels::Entity::find()
@@ -311,8 +303,7 @@ pub async fn create_channel_in_group(
         .column_as(groups::Column::Icon, "group_icon")
         .into_model::<ChannelWithGroup>()
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound("Channel not found after creation".to_string()))?;
 
     tracing::info!(
@@ -383,8 +374,7 @@ pub async fn get_group_videos(
     let group = groups::Entity::find()
         .filter(groups::Column::Id.eq(&group_id))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound(format!("Group {} not found", group_id)))?;
 
     let has_access = group.user_id == user_id || {
@@ -392,8 +382,7 @@ pub async fn get_group_videos(
             .filter(group_members::Column::GroupId.eq(&group_id))
             .filter(group_members::Column::UserId.eq(&user_id))
             .one(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
+            .await?
             .is_some()
     };
 
@@ -417,7 +406,7 @@ pub async fn get_group_videos(
         count_query = count_query.filter(videos::Column::ChannelId.eq(ch_id));
     }
 
-    let total_count = count_query.count(&sea_db).await.map_err(AppError::SeaORM)?;
+    let total_count = count_query.count(&sea_db).await?;
 
     let total_result: i64 = total_count.try_into().unwrap_or(0);
     let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
@@ -437,8 +426,7 @@ pub async fn get_group_videos(
         .limit(limit as u64)
         .offset(offset as u64)
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let video_responses: Vec<VideoResponse> = videos.into_iter().map(|v| v.into()).collect();
 
@@ -469,8 +457,7 @@ pub async fn delete_group_videos(
     let group = groups::Entity::find()
         .filter(groups::Column::Id.eq(&group_id))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound(format!("Group {} not found", group_id)))?;
 
     if group.user_id != user_id {
@@ -483,8 +470,7 @@ pub async fn delete_group_videos(
         .filter(videos::Column::GroupId.eq(&group_id))
         .filter(videos::Column::UserId.eq(&user_id))
         .exec(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let _deleted_count = delete_result;
 
@@ -510,8 +496,7 @@ pub async fn sync_group_videos(
     let group = groups::Entity::find()
         .filter(groups::Column::Id.eq(&group_id))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound(format!("Group {} not found", group_id)))?;
 
     let has_access = group.user_id == user_id || {
@@ -519,8 +504,7 @@ pub async fn sync_group_videos(
             .filter(group_members::Column::GroupId.eq(&group_id))
             .filter(group_members::Column::UserId.eq(&user_id))
             .one(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
+            .await?
             .is_some()
     };
 
@@ -582,8 +566,7 @@ pub async fn sync_group_videos(
         .filter(channels::Column::UserId.eq(&user_id))
         .filter(channels::Column::ContentType.eq("youtube"))
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     if channels_in_group.is_empty() {
         return Ok(Json(ApiResponse::success(
@@ -655,7 +638,7 @@ pub async fn get_groupshelf_groups(
 
     let count_q = groups::Entity::find().filter(groups::Column::EnableGroupshelf.eq(true));
 
-    let total_result_u64 = count_q.count(&sea_db).await.map_err(AppError::SeaORM)?;
+    let total_result_u64 = count_q.count(&sea_db).await?;
 
     let total_result = total_result_u64.try_into().unwrap();
     let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
@@ -668,7 +651,7 @@ pub async fn get_groupshelf_groups(
         .limit(limit as u64)
         .offset(offset as u64);
 
-    let rows = data_q.all(&sea_db).await.map_err(AppError::SeaORM)?;
+    let rows = data_q.all(&sea_db).await?;
 
     let group_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
 
@@ -691,8 +674,7 @@ pub async fn get_groupshelf_groups(
             .column_as(groups::Column::Icon, "group_icon")
             .into_model::<ChannelWithGroup>()
             .all(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
+            .await?
     } else {
         Vec::new()
     };
@@ -766,8 +748,7 @@ pub async fn copy_groupshelf_group(
         .filter(groups::Column::Id.eq(&group_id))
         .filter(groups::Column::EnableGroupshelf.eq(true))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| {
             AppError::NotFound("Group not found or groupshelf not enabled".to_string())
         })?;
@@ -776,8 +757,7 @@ pub async fn copy_groupshelf_group(
         .filter(groups::Column::UserId.eq(&user_id))
         .filter(groups::Column::Name.eq(&source_group.name))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     if existing_group.is_some() {
         return Err(AppError::BadRequest(
@@ -814,13 +794,12 @@ pub async fn copy_groupshelf_group(
             updated_at: Set(Some(now)),
         };
 
-        let _created_group = new_group.insert(sea_db).await.map_err(AppError::SeaORM)?;
+        let _created_group = new_group.insert(sea_db).await?;
 
         let channels = channels::Entity::find()
             .filter(channels::Column::GroupId.eq(&source_group.id))
             .all(sea_db)
-            .await
-            .map_err(AppError::SeaORM)?;
+            .await?;
 
         for channel in channels {
             let new_channel_id = Uuid::new_v4().to_string();
@@ -837,7 +816,7 @@ pub async fn copy_groupshelf_group(
                 created_at: Set(Some(now)),
                 updated_at: Set(Some(now)),
             };
-            new_channel.insert(sea_db).await.map_err(AppError::SeaORM)?;
+            new_channel.insert(sea_db).await?;
         }
 
         parent_id_map.insert(source_group.id.clone(), new_group_id.clone());
@@ -860,8 +839,7 @@ pub async fn copy_groupshelf_group(
         let children = groups::Entity::find()
             .filter(groups::Column::ParentId.eq(&current_parent_id))
             .all(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?;
+            .await?;
 
         for child in children {
             if let Some(new_parent_id) = parent_id_map.get(&current_parent_id) {
@@ -882,13 +860,12 @@ pub async fn copy_groupshelf_group(
                     updated_at: Set(Some(naive_now)),
                 };
 
-                let _created_child = new_child.insert(&sea_db).await.map_err(AppError::SeaORM)?;
+                let _created_child = new_child.insert(&sea_db).await?;
 
                 let child_channels = channels::Entity::find()
                     .filter(channels::Column::GroupId.eq(&child.id))
                     .all(&sea_db)
-                    .await
-                    .map_err(AppError::SeaORM)?;
+                    .await?;
 
                 for channel in child_channels {
                     let new_channel_id = format!("{}/{}", user_id, Uuid::new_v4());
@@ -905,10 +882,7 @@ pub async fn copy_groupshelf_group(
                         created_at: Set(Some(naive_now)),
                         updated_at: Set(Some(naive_now)),
                     };
-                    new_channel
-                        .insert(&sea_db)
-                        .await
-                        .map_err(AppError::SeaORM)?;
+                    new_channel.insert(&sea_db).await?;
                 }
 
                 parent_id_map.insert(child.id.clone(), new_child_id);
@@ -920,8 +894,7 @@ pub async fn copy_groupshelf_group(
     let created_group = groups::Entity::find()
         .filter(groups::Column::Id.eq(parent_id_map.get(&source_group.id).unwrap()))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound("Created group not found".to_string()))?;
 
     redis_cache.invalidate_user(&user_id).await;
@@ -999,8 +972,7 @@ pub async fn get_subgroups_by_channel(
             .column(groups::Column::EnableGroupshelf)
             .into_model::<SubgroupFlat>()
             .all(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?;
+            .await?;
 
         for child in children {
             subgroups.push(child.clone());
