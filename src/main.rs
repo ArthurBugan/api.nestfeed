@@ -16,6 +16,7 @@ use crate::email::EmailClient;
 
 use crate::db::init_db;
 
+use crate::api::common::compression::compression_layer;
 use crate::api::common::metrics::http_metrics;
 use crate::api::common::tracing::{
     make_custom_span, on_custom_failure, on_custom_request, on_custom_response,
@@ -299,6 +300,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .merge(create_v1_routes(app_state.clone()).with_state(app_state.clone()))
         .merge(create_v2_router(app_state.clone()).with_state(app_state.clone()))
         .merge(create_v3_router(app_state.clone()).with_state(app_state.clone()))
+        // gzip/brotli for clients that ask; see api/common/compression.rs.
+        .layer(compression_layer())
         .layer(cors)
         .layer(CookieManagerLayer::new())
         .layer(
