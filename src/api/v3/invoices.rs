@@ -42,15 +42,7 @@ pub async fn get_invoice_history(
         ..
     } = inner;
 
-    let dodo_api_key = std::env::var("DODO_API_KEY")
-        .map_err(|_| AppError::BadRequest("DODO_API_KEY not set".to_string()))?;
-
-    let environment = std::env::var("DODO_ENVIRONMENT").unwrap_or_else(|_| "test_mode".to_string());
-
-    let base_url = match environment.as_str() {
-        "live_mode" => "https://live.dodopayments.com",
-        _ => "https://test.dodopayments.com",
-    };
+    let dodo = crate::api::v3::payments::DodoClient::from_env(&http_client)?;
 
     let active_sub = subscription_plans_users::Entity::find()
         .filter(subscription_plans_users::Column::UserId.eq(user_id.clone()))
@@ -63,11 +55,8 @@ pub async fn get_invoice_history(
         .and_then(|s| s.external_customer_id.clone());
 
     let items = if let Some(ref cus_id) = customer_id {
-        let response = http_client
-            .get(format!("{}/payments", base_url))
-            .header("Authorization", format!("Bearer {}", dodo_api_key))
-            .header("Content-Type", "application/json")
-            .header("Dodo-Environment", &environment)
+        let response = dodo
+            .request(reqwest::Method::GET, "/payments")
             .query(&[("customer_id", cus_id)])
             .send()
             .await
