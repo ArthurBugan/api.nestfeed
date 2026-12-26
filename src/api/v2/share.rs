@@ -77,7 +77,6 @@ pub async fn generate_share_link(
         Err(e) => return Err(AppError::Authentication(anyhow::anyhow!(format!("Authentication error: {}", e)))),
     };
 
-    // Check if the user is the owner of the group or has admin role
     let is_owner_or_admin = match sqlx::query_scalar::<_, bool>(
         r#"
         SELECT EXISTS(
@@ -109,9 +108,7 @@ pub async fn generate_share_link(
         )));
     }
 
-    if let Err(e) = enforce_group_sharing_allowed(&db, &user_id).await {
-        return Err(e);
-    }
+    enforce_group_sharing_allowed(&db, &user_id).await?;
 
     let share_link_id = Uuid::new_v4().to_string(); // Generate UUID for id
     let link_code = Uuid::new_v4().to_string();
@@ -322,8 +319,8 @@ fn copy_group_recursive(
     .bind(&original_group.description)
     .bind(&original_group.category)
     .bind(&new_parent_id)
-    .bind(&original_group.nesting_level)
-    .bind(&original_group.display_order)
+    .bind(original_group.nesting_level)
+    .bind(original_group.display_order)
     .fetch_one(&db)
     .await
     .map_err(|e| {
@@ -331,7 +328,6 @@ fn copy_group_recursive(
         AppError::Database(anyhow::Error::from(e).context("Failed to copy group"))
     })?;
 
-    // Fetch channels for the original group directly
     let original_channels_for_copy = sqlx::query_as::<_, ChannelWithGroup>(
         "SELECT c.*, g.name as group_name, g.icon as group_icon FROM channels c INNER JOIN users u ON u.id = c.user_id LEFT JOIN groups g ON g.id = c.group_id WHERE u.id = $1 AND c.group_id = $2 ORDER BY c.created_at DESC"
     )

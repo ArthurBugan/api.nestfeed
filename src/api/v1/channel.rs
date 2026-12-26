@@ -1,18 +1,14 @@
 use crate::errors::AppError;
 use anyhow::Result;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::Json;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, to_string_pretty, Value};
+use serde_json::{json, Value};
 use sqlx::{FromRow, PgPool};
-use tower_cookies::Cookies;
-use uuid::Uuid;
 
 use crate::InnerState;
 use crate::api::common::middleware::AuthUser;
-
-use crate::api::v1::user::{get_email_from_token, get_user_id_from_token};
 
 #[derive(Serialize, Deserialize, FromRow, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -83,8 +79,6 @@ pub async fn replace_youtube_channels(
 
 #[tracing::instrument(name = "Count all channels", skip(db), fields(user_id = %user_id))]
 pub async fn count_all_channels(user_id: String, db: &PgPool) -> Result<i64, AppError> {
-    let start_time = std::time::Instant::now();
-    tracing::debug!("Starting count_all_channels for user_id: {}", user_id);
 
     let count: i64 =
         match sqlx::query_scalar("SELECT COUNT(*) FROM youtube_channels where user_id = $1")
@@ -93,7 +87,6 @@ pub async fn count_all_channels(user_id: String, db: &PgPool) -> Result<i64, App
             .await
         {
             Ok(count) => {
-                tracing::debug!("count_all_channels: Found {} channels", count);
                 count
             }
             Err(e) => {
@@ -105,8 +98,6 @@ pub async fn count_all_channels(user_id: String, db: &PgPool) -> Result<i64, App
             }
         };
 
-    let duration = start_time.elapsed();
-    tracing::debug!("count_all_channels: Completed in {:?}", duration);
     Ok(count)
 }
 

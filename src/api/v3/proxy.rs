@@ -1,4 +1,4 @@
-use axum::{extract::State, Json};
+use axum::Json;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use std::collections::hash_map::DefaultHasher;

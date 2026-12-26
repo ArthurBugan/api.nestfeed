@@ -13,11 +13,9 @@ use crate::api::v1::channel::save_youtube_channels;
 use crate::api::v1::auth::{check_google_session, me, disconnect_google};
 use crate::api::v1::discord_auth::{check_discord_session, disconnect_discord};
 
-
 /// Creates V1 API routes (existing routes for backward compatibility)
 #[tracing::instrument(name = "create_v1_routes", skip(state))]
 pub fn create_v1_routes(state: InnerState) -> Router<InnerState> {
-    tracing::info!("Setting up V1 API routes");
 
     Router::new()
         // YouTube integration routes

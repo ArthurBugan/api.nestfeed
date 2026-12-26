@@ -90,7 +90,7 @@ pub async fn list_share_links(
     let user_id = get_user_id_from_token(auth_token).await?;
 
     let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(20).max(1).min(100);
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let offset = (page - 1) * limit;
 
     let cache_key = format!(
@@ -112,7 +112,6 @@ pub async fn list_share_links(
         .add(groups::Column::UserId.eq(user_id.clone()))
         .add(group_members::Column::UserId.eq(user_id.clone()));
 
-    // Count total records
     let mut count_q = share_links::Entity::find()
         .join(JoinType::LeftJoin, share_links::Relation::Groups.def())
         .join(JoinType::LeftJoin, groups::Relation::GroupMembers.def())
@@ -142,7 +141,6 @@ pub async fn list_share_links(
     let has_next = page < total_pages;
     let has_prev = page > 1;
 
-    // Query data
     let mut data_q = share_links::Entity::find()
         .join(JoinType::LeftJoin, share_links::Relation::Groups.def())
         .join(JoinType::LeftJoin, groups::Relation::GroupMembers.def())
@@ -238,7 +236,6 @@ pub async fn create_share_link(
         permission: Set(payload.permission),
         created_at: Set(created_at),
         expires_at: Set(payload.expires_at),
-        ..Default::default()
     };
 
     new_share_link.insert(&sea_db).await.map_err(AppError::SeaORM)?;

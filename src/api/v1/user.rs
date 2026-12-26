@@ -1,4 +1,3 @@
-use crate::api::v1::oauth::Session;
 use crate::authentication::compute_password_hash;
 use crate::authentication::password::{Credentials};
 use crate::api::v1::login::Claims;
@@ -61,7 +60,6 @@ pub struct UpdatePasswordRequest {
     pub password_confirmation: String,
 }
 
-
 #[tracing::instrument(name = "Saving new user in the database", skip(user, transaction), err)]
 pub async fn create_user(
     transaction: &mut Transaction<'_, Postgres>,
@@ -69,13 +67,6 @@ pub async fn create_user(
 ) -> Result<String, AppError> {
     let uuid = Uuid::new_v4().to_string();
 
-    tracing::info!(
-        "Attempting to create user with id {} and email {}",
-        uuid,
-        user.email
-    );
-
-    // First, check if user already exists
     let existing_user_check = sqlx::query_as::<_, User>(r#"SELECT * FROM users WHERE email = $1"#)
     .bind(&user.email)
     .fetch_optional(&mut **transaction)
@@ -105,28 +96,23 @@ pub async fn create_user(
     transaction.execute(query).await.map_err(|e| {
         tracing::error!("Failed to insert user into database: {}", e);
         
-        // Handle specific database constraint violations
-        match &e {
-            sqlx::Error::Database(db_err) => {
-                if let Some(constraint) = db_err.constraint() {
-                    match constraint {
-                        "users_email_key" | "users_email_unique" => {
-                            return AppError::Conflict(format!("User with email '{}' already exists", user.email));
-                        }
-                        _ => {
-                            tracing::error!("Database constraint violation: {}", constraint);
-                        }
-                    }
-                }
-                
-                // Check for duplicate key error codes (PostgreSQL specific)
-                if let Some(code) = db_err.code() {
-                    if code == "23505" { // unique_violation
+        if let sqlx::Error::Database(db_err) = &e {
+            if let Some(constraint) = db_err.constraint() {
+                match constraint {
+                    "users_email_key" | "users_email_unique" => {
                         return AppError::Conflict(format!("User with email '{}' already exists", user.email));
+                    }
+                    _ => {
+                        tracing::error!("Database constraint violation: {}", constraint);
                     }
                 }
             }
-            _ => {}
+            
+            if let Some(code) = db_err.code() {
+                if code == "23505" { // unique_violation
+                    return AppError::Conflict(format!("User with email '{}' already exists", user.email));
+                }
+            }
         }
         
         AppError::Database(anyhow::Error::from(e).context("Failed to create user"))
@@ -150,7 +136,6 @@ pub async fn create_user(
         AppError::Database(anyhow::Error::from(e).context("Failed to assign default subscription"))
     })?;
 
-    tracing::info!("Successfully created user with id: {} and assigned to default plan {}", uuid, default_plan_id);
     Ok(uuid)
 }
 
@@ -220,30 +205,6 @@ pub async fn get_user_id_from_email(
     Ok(id)
 }
 
-#[tracing::instrument(name = "Get email from original email", skip(pool))]
-pub async fn get_email_from_original_email(
-    pool: &PgPool,
-    original_email: &str,
-) -> Result<String, AppError> {
-    let session = sqlx::query_as::<_, Session>(r#"SELECT * FROM sessions WHERE original_email = $1"#)
-        .bind(original_email)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to get session from original email")))?
-        .user_id;
-    
-    tracing::info!("Email found for original email {}: user_id {}", original_email, session);
-
-    let email = sqlx::query_scalar::<_, String>(r#"SELECT email FROM users u WHERE u.id = $1"#)
-        .bind(session)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to get email from original email")))?;
-    
-    tracing::info!("Email found for original email {}: email {}", original_email, email);
-    Ok(email)
-}
-
 #[tracing::instrument(name = "Get email from token", skip(token))]
 pub async fn get_email_from_token(token: String) -> Result<String, AppError> { // Changed return type and error handling
     let secret = std::env::var("PAS_TKN")
@@ -277,7 +238,7 @@ pub async fn get_language(headers: HeaderMap) -> Result<Json<Value>, (StatusCode
         None => String::new(),
     };
 
-    let header_parts: Vec<&str> = header_value.split(|c| c == ',' || c == ';').collect();
+    let header_parts: Vec<&str> = header_value.split([',', ';']).collect();
     Ok(Json(json!({ "language": header_parts[1] })))
 }
 
@@ -292,7 +253,6 @@ pub async fn delete_account(
         .map(|c| c.value().to_string())
         .ok_or_else(|| AppError::Unexpected(anyhow::anyhow!("Missing auth-token cookie")));
 
-    // Now get_user_id_from_token returns Result<String, AppError>
     let user_id = get_user_id_from_token(auth_token?).await?;
 
     let channels_pattern = format!("user:{}:channels:*", user_id);
@@ -332,7 +292,6 @@ pub async fn delete_account(
         .await
         .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete youtube_channels")))?;
 
-
     sqlx::query!("DELETE FROM subscription_plans_users WHERE user_id = $1", &user_id)
         .execute(&db)
         .await
@@ -366,7 +325,6 @@ pub async fn delete_account(
     Ok(Json(json!({ "success": "true" })))
 }
 
-
 #[tracing::instrument(name = "Update user password", skip(cookies, inner, payload))]
 pub async fn update_password(
     cookies: Cookies,
@@ -381,7 +339,7 @@ pub async fn update_password(
         .ok_or_else(|| AppError::Unexpected(anyhow::anyhow!("Missing auth-token cookie")))?;
 
     let user_id = get_user_id_from_token(auth_token).await?;
-    let creds = Credentials { email: user_id.clone(), password: payload.password.clone() };
+    let _creds = Credentials { email: user_id.clone(), password: payload.password.clone() };
 
     let password_hash = compute_password_hash(payload.password_confirmation).await?;
 

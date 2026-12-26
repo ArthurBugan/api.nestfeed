@@ -12,7 +12,7 @@ use axum::Json;
 use chrono::NaiveDateTime;
 use sea_orm::FromQueryResult;
 use serde::{Deserialize, Serialize};
-use sqlx::{Execute, FromRow, Postgres, QueryBuilder};
+use sqlx::{FromRow, Postgres, QueryBuilder};
 use tower_cookies::Cookies;
 
 /// Pagination parameters for channel queries
@@ -82,8 +82,6 @@ pub async fn all_channels(
     State(inner): State<InnerState>,
     Query(params): Query<ChannelPaginationParams>,
 ) -> Result<Json<PaginatedChannelsResponse>, AppError> {
-    let start_time = std::time::Instant::now();
-    tracing::info!("Starting all_channels request");
 
     let fetch_channels_timeout = tokio::time::Duration::from_millis(10000);
     let InnerState { db, .. } = inner.clone();
@@ -100,7 +98,6 @@ pub async fn all_channels(
 
     let user_id = match get_user_id_from_token(auth_token).await {
         Ok(user_id) => {
-            tracing::debug!("all_channels: Successfully extracted user_id from token");
             user_id
         }
         Err(e) => {
@@ -114,9 +111,8 @@ pub async fn all_channels(
 
     tracing::info!("all_channels: Fetching channels for user_id: {}", user_id);
 
-    // Set default pagination values
     let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(25).max(1).min(100); // Cap at 100 items per page
+    let limit = params.limit.unwrap_or(25).clamp(1, 100); // Cap at 100 items per page
     let offset = (page - 1) * limit;
 
     let cache_key = format!(
@@ -134,9 +130,7 @@ pub async fn all_channels(
     {
         if let Some(cached_response) = cached {
             if cached_response.data.is_empty() {
-                tracing::debug!("all_channels: cache hit but empty payload for page {}, skipping cache", page);
             } else {
-                tracing::debug!("all_channels: returning cached page {}", page);
                 return Ok(Json(cached_response));
             }
         }
@@ -150,8 +144,8 @@ pub async fn all_channels(
     );
 
     // Optimized single query with CTEs
-    let query = if params.search.is_some() && !params.search.as_ref().unwrap().trim().is_empty() {
-        let search_pattern = format!("%{}%", params.search.as_ref().unwrap().trim());
+    let search = params.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let query = if search.is_some() {
         r#"
             WITH user_channels AS (
                 SELECT c.id, c.user_id, c.group_id, c.name, c.channel_id, c.thumbnail, c.created_at, c.updated_at, g.name as group_name, g.icon as group_icon, c.url, c.content_type 
@@ -193,11 +187,7 @@ pub async fn all_channels(
         "#
     };
 
-    let search_pattern = if params.search.is_some() && !params.search.as_ref().unwrap().trim().is_empty() {
-        Some(format!("%{}%", params.search.as_ref().unwrap().trim()))
-    } else {
-        None
-    };
+    let search_pattern = search.map(|s| format!("%{s}%"));
 
     let channels = match tokio::time::timeout(
         fetch_channels_timeout,
@@ -223,10 +213,6 @@ pub async fn all_channels(
     .await
     {
         Ok(Ok(channels)) => {
-            tracing::info!(
-                "all_channels: Successfully fetched {} channels",
-                channels.len()
-            );
             channels
         }
         Ok(Err(e)) => {
@@ -248,7 +234,6 @@ pub async fn all_channels(
         }
     };
 
-    // Count total channels for pagination - simplified
     let count_query = if search_pattern.is_some() {
         r#"
             SELECT COUNT(*) FROM (
@@ -339,13 +324,6 @@ pub async fn all_channels(
         }
     }
 
-    let duration = start_time.elapsed();
-    tracing::info!(
-        "all_channels: Completed successfully in {:?} - found {} total channels, {} pages",
-        duration,
-        total_count,
-        total_pages
-    );
     Ok(Json(response))
 }
 
@@ -383,7 +361,6 @@ pub async fn patch_channel(
     crate::api::v3::channels::check_group_channel_permission(&sea_db, &payload.group_id, &user_id).await?;
     enforce_channel_addition_limit(&db.clone(), &user_id, &payload.group_id.clone(), 1).await?;
 
-    // First, check if the channel exists at all
     let channel_exists =
         match sqlx::query_scalar::<_, String>("SELECT id FROM channels WHERE id = $1 and user_id = $2")
             .bind(&channel_id)
@@ -405,7 +382,7 @@ pub async fn patch_channel(
 
     let updated_channel = if channel_exists {
         // If channel exists, verify user ownership/permissions before updating
-        let existing_channel_with_permissions = match sqlx::query_as::<_, ChannelWithGroup>(
+        let _existing_channel_with_permissions = match sqlx::query_as::<_, ChannelWithGroup>(
             "SELECT
                 c.*,
                 g.name AS group_name,
@@ -449,7 +426,6 @@ pub async fn patch_channel(
             }
         };
 
-        // Update existing channel
         tracing::info!(
             "patch_channel: Updating existing channel {} for user {}",
             channel_id,
@@ -480,12 +456,10 @@ pub async fn patch_channel(
             separated.push_bind_unseparated(content_type);
         }
 
-        // Add WHERE clause
         builder.push(" WHERE id = ");
         builder.push_bind(&channel_id);
         builder.push(" RETURNING *");
 
-        tracing::debug!("patch_channel: Executing update query: {:?}", builder.sql());
         let query = builder.build_query_as::<Channel>();
 
         let update_timeout = tokio::time::Duration::from_millis(5000);
@@ -531,13 +505,9 @@ pub async fn patch_channel(
 
         fetched_channel
     } else {
-        // Create new channel
         tracing::info!("patch_channel: Creating new channel with ID {}", channel_id);
 
-        let cleaned_url = match payload.url {
-            Some(ref url) => Some(url.replace("@", "")),
-            None => None,
-        };
+        let cleaned_url = payload.url.as_ref().map(|url| url.replace("@", ""));
 
         let create_timeout = tokio::time::Duration::from_millis(10000); // 10 seconds timeout for creation
 
@@ -600,7 +570,6 @@ pub async fn patch_channel(
 
         if let Some(role) = member_role {
             if role == "admin" || role == "editor" {
-                // If admin/editor, create channel on behalf of the group owner
                 effective_user_id_for_channel_creation = group_owner_id.clone();
             } else {
                 // If just a member, they must be the owner to create a channel
@@ -638,10 +607,6 @@ pub async fn patch_channel(
         .await
         {
             Ok(Ok(channel)) => {
-                tracing::debug!(
-                    "patch_channel: Successfully created new channel with ID: {}",
-                    channel.id.as_deref().unwrap_or_default()
-                );
                 channel
             }
             Ok(Err(e)) => {
@@ -718,10 +683,6 @@ pub async fn all_channels_by_group_id(
         .await
     {
         if let Some(cached_response) = cached {
-            tracing::debug!(
-                "all_channels_by_group_id: returning cached group channels {}",
-                &group_id
-            );
             return Ok(cached_response);
         }
     }
@@ -738,11 +699,6 @@ pub async fn all_channels_by_group_id(
     .await
     {
         Ok(Ok(channels)) => {
-            tracing::info!(
-                "all_channels_by_group_id: Successfully fetched {} channels for group {}",
-                channels.len(),
-                group_id
-            );
             channels
         }
         Ok(Err(e)) => {
@@ -775,65 +731,12 @@ pub async fn all_channels_by_group_id(
     Ok(channels)
 }
 
-#[tracing::instrument(name = "Get count of channels by channel ID for user", skip(db))]
-pub async fn all_count_by_channel_id(
-    db: &sqlx::PgPool,
-    group_id: &str,
-    user_id: &str,
-) -> Result<i64, AppError> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)
-            FROM channels c
-            WHERE c.group_id = $1
-            AND EXISTS (
-                SELECT 1
-                FROM groups g
-                LEFT JOIN group_members gm
-                ON gm.group_id = g.id
-                AND gm.user_id = $2
-                WHERE g.id = c.group_id
-                AND (
-                    g.user_id = $2
-                    OR gm.user_id IS NOT NULL
-                )
-            )",
-    )
-    .bind(group_id)
-    .bind(user_id)
-    .fetch_one(db)
-    .await?;
-
-    Ok(count)
-}
-
-#[tracing::instrument(name = "Delete all channels by group ID for user")]
-async fn delete_channels_by_group_id(
-    db: &sqlx::PgPool,
-    group_id: &str,
-    user_id: &str,
-) -> Result<(), AppError> {
-    sqlx::query!(
-        "DELETE FROM channels WHERE group_id = $1 AND user_id = $2",
-        group_id,
-        user_id
-    )
-    .execute(db)
-    .await?;
-
-    Ok(())
-}
-
 #[tracing::instrument(name = "Get channel by ID", skip(cookies, inner))]
 pub async fn get_channel_by_id(
     cookies: Cookies,
     State(inner): State<InnerState>,
     Path(channel_id): Path<String>,
 ) -> Result<Json<ApiResponse<ChannelWithGroup>>, AppError> {
-    let start_time = std::time::Instant::now();
-    tracing::info!(
-        "Starting get_channel_by_id request for channel_id: {}",
-        channel_id
-    );
 
     let fetch_channel_timeout = tokio::time::Duration::from_millis(5000); // 5 seconds timeout
     let InnerState { db, .. } = inner;
@@ -850,7 +753,6 @@ pub async fn get_channel_by_id(
 
     let user_id = match get_user_id_from_token(auth_token).await {
         Ok(user_id) => {
-            tracing::debug!("get_channel_by_id: Successfully extracted user_id from token");
             user_id
         }
         Err(e) => {
@@ -862,12 +764,6 @@ pub async fn get_channel_by_id(
         }
     };
 
-    tracing::info!(
-        "get_channel_by_id: Fetching channel {} for user_id: {}",
-        channel_id,
-        user_id
-    );
-
     let cache_key = format!("user:{}:channel:{}", user_id, channel_id);
     if let Ok(cached) = inner
         .redis_cache
@@ -875,7 +771,6 @@ pub async fn get_channel_by_id(
         .await
     {
         if let Some(cached_response) = cached {
-            tracing::debug!("get_channel_by_id: returning cached channel {}", channel_id);
             return Ok(Json(ApiResponse::success(cached_response)));
         }
     }
@@ -896,10 +791,6 @@ pub async fn get_channel_by_id(
     .await
     {
         Ok(Ok(Some(channel))) => {
-            tracing::info!(
-                "get_channel_by_id: Successfully fetched channel {}",
-                channel_id
-            );
             channel
         }
         Ok(Ok(None)) => {
@@ -934,12 +825,6 @@ pub async fn get_channel_by_id(
         }
     };
 
-    tracing::info!(
-        "Finished get_channel_by_id request for channel_id: {} in {:?}",
-        channel_id,
-        start_time.elapsed()
-    );
-
     if let Err(e) = inner.redis_cache.set_json(&cache_key, &channel, 300).await {
         tracing::warn!("get_channel_by_id: redis SETEX error: {:?}", e);
     }
@@ -952,11 +837,6 @@ pub async fn delete_channel(
     State(inner): State<InnerState>,
     Path(channel_id): Path<String>,
 ) -> Result<Json<ApiResponse<String>>, Json<ApiResponse<String>>> {
-    let start_time = std::time::Instant::now();
-    tracing::info!(
-        "Starting delete_channel request for channel_id: {}",
-        channel_id
-    );
 
     let delete_channel_timeout = tokio::time::Duration::from_millis(5000); // 5 seconds timeout
     let InnerState { db, redis_cache, .. } = inner;
@@ -973,7 +853,6 @@ pub async fn delete_channel(
 
     let user_id = match get_user_id_from_token(auth_token).await {
         Ok(user_id) => {
-            tracing::debug!("delete_channel: Successfully extracted user_id from token");
             user_id
         }
         Err(e) => {
@@ -987,12 +866,6 @@ pub async fn delete_channel(
             ))));
         }
     };
-
-    tracing::info!(
-        "delete_channel: Deleting channel {} for user_id: {}",
-        channel_id,
-        user_id
-    );
 
     let result: Result<ApiResponse<String>, ApiResponse<String>> = match tokio::time::timeout(
         delete_channel_timeout,
@@ -1017,10 +890,6 @@ pub async fn delete_channel(
                     channel_id
                 ))));
             }
-            tracing::info!(
-                "delete_channel: Successfully deleted channel {}",
-                channel_id
-            );
             redis_cache
                 .del_pattern(&format!("user:{}:group:*", user_id))
                 .await

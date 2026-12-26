@@ -11,7 +11,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
 };
 use serde::Deserialize;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use crate::api::v3::entities::videos;
 use crate::errors::AppError;
@@ -139,7 +139,6 @@ impl VideoSyncService {
         const CONCURRENCY: usize = 4;
         let results: Vec<(String, Result<usize, AppError>)> = stream::iter(channel_ids)
             .map(|channel_id| async move {
-                info!("Syncing videos for channel: {}", channel_id);
                 (channel_id.clone(), self.sync_channel_videos(user_id, group_id, &channel_id, google_token).await)
             })
             .buffer_unordered(CONCURRENCY)
@@ -153,7 +152,6 @@ impl VideoSyncService {
             match result {
                 Ok(count) => {
                     total_synced += count;
-                    info!("Synced {} videos for channel {}", count, channel_id);
                 }
                 Err(e) => {
                     error!("Failed to sync videos for channel {}: {:?}", channel_id, e);
@@ -192,7 +190,6 @@ impl VideoSyncService {
         // Step 1: Get existing video IDs from DB for this channel (no API call)
         let existing_videos = self.get_existing_video_ids(channel_id).await?;
         
-        // Step 2: Get video IDs from uploads playlist (1 quota unit)
         let playlist_video_ids = self.fetch_uploads_playlist(channel_id, google_token, max_results).await?;
         
         if playlist_video_ids.is_empty() {
@@ -210,10 +207,7 @@ impl VideoSyncService {
             info!("All videos already synced for channel: {}", channel_id);
             return Ok(0);
         }
-        
-        info!("Fetching {} new videos for channel {}", video_ids_to_fetch.len(), channel_id);
-        
-        // Step 4: Fetch video details (1 quota unit for up to 50 videos)
+
         let videos_response = self.fetch_video_details(&video_ids_to_fetch, google_token).await?;
         
         let mut synced_count = 0;
@@ -298,8 +292,8 @@ impl VideoSyncService {
         max_results: i32,
     ) -> Result<Vec<String>, AppError> {
         // Channel uploads playlist ID is "UU" + channel_id (without "UC" prefix)
-        let uploads_playlist_id = if channel_id.starts_with("UC") {
-            format!("UU{}", &channel_id[2..])
+        let uploads_playlist_id = if let Some(rest) = channel_id.strip_prefix("UC") {
+            format!("UU{rest}")
         } else {
             format!("UU{}", channel_id)
         };

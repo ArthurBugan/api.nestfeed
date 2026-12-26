@@ -62,7 +62,6 @@ pub async fn is_owner_or_admin(
 ) -> Result<bool, AppError> {
     let timeout_duration = std::time::Duration::from_millis(5000); // 5 seconds timeout
 
-    // Check if user is the group owner
     let is_owner = timeout_query(
         timeout_duration,
         sqlx::query_scalar::<_, bool>(
@@ -78,7 +77,6 @@ pub async fn is_owner_or_admin(
         return Ok(true);
     }
 
-    // Check if user is an admin in group_members
     let is_admin = timeout_query(
         timeout_duration,
         sqlx::query_scalar::<_, bool>(
@@ -121,7 +119,6 @@ pub async fn is_editor_or_owner(
 ) -> Result<bool, AppError> {
     let timeout_duration = std::time::Duration::from_millis(5000); // 5 seconds timeout
 
-    // Check if user is the group owner
     let is_owner = timeout_query(
         timeout_duration,
         sqlx::query_scalar::<_, bool>(
@@ -137,7 +134,6 @@ pub async fn is_editor_or_owner(
         return Ok(true);
     }
 
-    // Check if user is an editor or admin in group_members
     let is_editor_or_admin = timeout_query(
         timeout_duration,
         sqlx::query_scalar::<_, bool>(

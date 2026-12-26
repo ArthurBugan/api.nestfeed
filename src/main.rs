@@ -21,22 +21,17 @@ use crate::api::common::tracing::{make_custom_span, on_custom_request, on_custom
 use crate::api::common::metrics::http_metrics;
 
 use anyhow::Result;
-use axum::extract::FromRef;
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderMap, HeaderName};
-use axum::{Extension, Router};
-use bytes::BytesMut;
-use hyper::Method;
+use axum::http::HeaderName;
+use axum::Router;
+use axum::http::Method;
 use sea_orm::{Database, DatabaseConnection};
 use sqlx::PgPool;
 use std::error::Error;
-use time::Duration;
 use tower::ServiceBuilder;
 use tower_cookies::CookieManagerLayer;
 use tower_http::cors::CorsLayer;
-use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
 
-use std::sync::{Arc, RwLock};
 use tower_http::trace::TraceLayer;
 use tracing::Level;
 
@@ -52,10 +47,6 @@ use opentelemetry_sdk::trace::{RandomIdGenerator, Sampler, SdkTracerProvider};
 use deadpool_redis::{Config as RedisConfig, Runtime};
 use crate::api::common::cache::RedisCache;
 
-struct AppState {
-    inner: InnerState,
-}
-
 use crate::api::v1::oauth::{build_google_oauth_client, build_discord_oauth_client, build_apple_oauth_client, OAuthClients};
 
 #[derive(Clone, Debug)]
@@ -70,20 +61,6 @@ struct InnerState {
     /// — building a client per handler call silently disables keep-alive.
     pub http_client: reqwest::Client,
 }
-
-#[derive(Default)]
-pub struct HeaderAppState {
-    pub headers: HeaderMap,
-    pub body: BytesMut,
-}
-
-impl FromRef<AppState> for InnerState {
-    fn from_ref(app_state: &AppState) -> InnerState {
-        app_state.inner.clone()
-    }
-}
-
-pub type SharedState = Arc<RwLock<HeaderAppState>>;
 
 fn otlp_env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.trim().is_empty())
@@ -221,8 +198,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     tracing::info!("Starting Groupify API server");
 
-    let shared_state = Arc::new(RwLock::new(HeaderAppState::default()));
-
     let email_client = EmailClient::new(
         std::env::var("EMAIL_BASE_URL")?,
         std::env::var("EMAIL")?,
@@ -234,11 +209,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cfg = RedisConfig::from_url(std::env::var("REDIS_URL").unwrap());
     let redis_pool = cfg.create_pool(Some(Runtime::Tokio1)).unwrap();
     let redis_cache = RedisCache { pool: redis_pool };
-
-    let session_store = MemoryStore::default();
-    let session = SessionManagerLayer::new(session_store)
-        .with_secure(false)
-        .with_expiry(Expiry::OnInactivity(Duration::days(120)));
 
     let oauth_id = std::env::var("GOOGLE_OAUTH_CLIENT_ID")?;
     let oauth_secret = std::env::var("GOOGLE_OAUTH_CLIENT")?;
@@ -308,7 +278,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         // visitor paid an extra OPTIONS round trip before the real request.
         .max_age(std::time::Duration::from_secs(2 * 60 * 60));
 
-    // Build the main application with versioned routes
     tracing::info!("Building application router with versioned routes");
 
     let app = Router::new()
@@ -316,10 +285,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .merge(create_v1_routes(app_state.clone()).with_state(app_state.clone()))
         .merge(create_v2_router(app_state.clone()).with_state(app_state.clone()))
         .merge(create_v3_router(app_state.clone()).with_state(app_state.clone()))
-        // Apply middleware layers
         .layer(cors)
         .layer(CookieManagerLayer::new())
-        .layer(session)
         .layer(
             ServiceBuilder::new()
                 .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
@@ -332,8 +299,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 )
                 .layer(PropagateRequestIdLayer::x_request_id()),
         )
-        .layer(axum::middleware::from_fn(http_metrics))
-        .layer(Extension(shared_state));
+        .layer(axum::middleware::from_fn(http_metrics));
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3010")
         .await

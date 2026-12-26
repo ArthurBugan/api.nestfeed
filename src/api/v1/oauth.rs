@@ -69,19 +69,12 @@ pub struct AuthRequest {
 
 #[derive(Debug, Deserialize, FromRow)]
 pub struct Session {
-    pub id: i32,
-    pub user_id: String,
-    pub session_id: String,
-    pub refresh_token: String,
     pub expires_at: DateTime<Utc>,
-    pub original_email: Option<String>,
 }
 
 #[derive(Deserialize, sqlx::FromRow, Clone)]
 pub struct UserProfile {
     pub email: String,
-    pub display_name: Option<String>,
-    pub avatar_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -94,7 +87,6 @@ pub struct OAuthClients {
 #[derive(Debug, Deserialize)]
 pub struct AppleTokenResponse {
     pub access_token: String,
-    pub token_type: String,
     pub expires_in: i64,
     pub refresh_token: Option<String>,
     pub id_token: Option<String>,
@@ -149,18 +141,14 @@ pub async fn exchange_apple_code(
         AppError::ExternalService(anyhow::anyhow!("Invalid token response"))
     })?;
 
-    tracing::debug!("Successfully exchanged Apple authorization code");
     Ok(token_response)
 }
 
 #[tracing::instrument(name = "Build Google OAuth client", skip(client_id, client_secret))]
 pub fn build_google_oauth_client(client_id: String, client_secret: String) -> BasicClient {
-    tracing::info!("Building Google OAuth client");
 
     let redirect_url = std::env::var("GOOGLE_REDIRECT_URL")
         .unwrap_or_else(|_| "https://coolify.nestfeed.app/api/auth/google_callback".to_string());
-
-    tracing::debug!("Using Google redirect URL: {}", redirect_url);
 
     build_client(
         client_id,
@@ -173,12 +161,9 @@ pub fn build_google_oauth_client(client_id: String, client_secret: String) -> Ba
 
 #[tracing::instrument(name = "Build Discord OAuth client", skip(client_id, client_secret))]
 pub fn build_discord_oauth_client(client_id: String, client_secret: String) -> BasicClient {
-    tracing::info!("Building Discord OAuth client");
 
     let redirect_url = std::env::var("DISCORD_REDIRECT_URL")
         .unwrap_or_else(|_| "https://coolify.nestfeed.app/api/auth/discord_callback".to_string());
-
-    tracing::debug!("Using Discord redirect URL: {}", redirect_url);
 
     build_client(
         client_id,
@@ -219,7 +204,6 @@ pub fn generate_apple_client_secret(
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some(key_id.to_string());
 
-    // Decode base64 private key
     let private_key_bytes = general_purpose::STANDARD
         .decode(private_key_base64)
         .map_err(|e| {
@@ -245,15 +229,12 @@ pub fn build_apple_oauth_client(
     key_id: String,
     private_key: String,
 ) -> BasicClient {
-    tracing::info!("Building Apple OAuth client");
 
     let client_secret = generate_apple_client_secret(&team_id, &client_id, &key_id, &private_key)
         .expect("Failed to generate Apple client secret");
 
     let redirect_url = std::env::var("APPLE_REDIRECT_URL")
         .unwrap_or_else(|_| "https://coolify.nestfeed.app/api/auth/apple_callback".to_string());
-
-    tracing::debug!("Using Apple redirect URL: {}", redirect_url);
 
     build_client(
         client_id,
@@ -373,8 +354,6 @@ pub async fn fetch_user_profile(
         ),
     };
 
-    tracing::debug!("Fetching user profile from: {}", url);
-
     let response = http_client
         .get(url)
         .header("Authorization", auth_header)
@@ -396,48 +375,11 @@ pub async fn fetch_user_profile(
         AppError::ExternalService(anyhow::anyhow!("Failed to fetch user profile: {}", e))
     })?;
 
-    tracing::debug!("Received user data: {:?}", user_data);
+    let email = user_data["email"].as_str().ok_or_else(|| {
+        AppError::ExternalService(anyhow::anyhow!("No email in {} profile", provider.as_str()))
+    })?;
+    let profile = UserProfile { email: email.to_string() };
 
-    let profile = match provider {
-        OAuthProvider::Google => UserProfile {
-            email: user_data["email"]
-                .as_str()
-                .ok_or_else(|| {
-                    AppError::ExternalService(anyhow::anyhow!("No email in Google profile"))
-                })?
-                .to_string(),
-            display_name: user_data["name"].as_str().map(|s| s.to_string()),
-            avatar_url: user_data["picture"].as_str().map(|s| s.to_string()),
-        },
-        OAuthProvider::Discord => UserProfile {
-            email: user_data["email"]
-                .as_str()
-                .ok_or_else(|| {
-                    AppError::ExternalService(anyhow::anyhow!("No email in Discord profile"))
-                })?
-                .to_string(),
-            display_name: user_data["username"].as_str().map(|s| s.to_string()),
-            avatar_url: user_data["avatar"].as_str().map(|avatar_hash| {
-                let user_id = user_data["id"].as_str().unwrap_or("0");
-                format!(
-                    "https://cdn.discordapp.com/avatars/{}/{}.png",
-                    user_id, avatar_hash
-                )
-            }),
-        },
-        OAuthProvider::Apple => UserProfile {
-            email: user_data["email"]
-                .as_str()
-                .ok_or_else(|| {
-                    AppError::ExternalService(anyhow::anyhow!("No email in Apple profile"))
-                })?
-                .to_string(),
-            display_name: None, // Apple UserInfo doesn't usually provide name
-            avatar_url: None,
-        },
-    };
-
-    tracing::info!("Successfully fetched profile for: {}", profile.email);
     Ok(profile)
 }
 
@@ -451,9 +393,7 @@ pub async fn update_user_session(
     provider: &OAuthProvider,
     original_email: &str,
 ) -> Result<(), AppError> {
-    tracing::info!("Updating user session for provider: {}", provider.as_str());
 
-    // First, get or create the user
     let user_id = get_or_create_user(db, email, provider).await?;
 
     // Store the provider's real expiry (calculate_token_expiry returns a
@@ -482,7 +422,6 @@ pub async fn update_user_session(
     .await
     .map_err(|e| AppError::Database(anyhow::anyhow!("Failed to upsert user session: {}", e)))?;
 
-    tracing::info!("Successfully updated session for user: {}", email);
     Ok(())
 }
 
@@ -492,7 +431,6 @@ async fn get_or_create_user(
     email: &str,
     provider: &OAuthProvider,
 ) -> Result<String, AppError> {
-    // Try to find existing user
     let user = sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE email = $1")
         .bind(email)
         .fetch_optional(db)
@@ -502,11 +440,9 @@ async fn get_or_create_user(
         })?;
 
     if let Some(user_id) = user {
-        tracing::debug!("Found existing user: {}", user_id);
         return Ok(user_id);
     }
 
-    // Create new user
     let user_id = uuid::Uuid::new_v4().to_string();
 
     sqlx::query!(
@@ -521,7 +457,6 @@ async fn get_or_create_user(
     .await
     .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to create user")))?;
 
-    tracing::info!("Created new user: {} for email: {}", user_id, email);
     Ok(user_id)
 }
 

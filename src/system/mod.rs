@@ -8,7 +8,6 @@ use axum::{
     Router,
 };
 
-
 use crate::api::v1::auth::{google_callback, google_login};
 use crate::api::v1::apple_auth::{apple_callback, apple_login, apple_mobile_auth};
 use crate::api::v1::discord_auth::{discord_callback, discord_login};
@@ -25,7 +24,6 @@ use crate::InnerState;
 /// Creates system routes
 #[tracing::instrument(name = "create_system_router", skip_all)]
 pub fn create_system_router(state: InnerState) -> Router<InnerState> {
-    tracing::info!("Creating system/unauthorized router");
 
     Router::new()
         .route("/health", get(health_check::health_check))
@@ -52,7 +50,6 @@ pub fn create_system_router(state: InnerState) -> Router<InnerState> {
         .route("/auth/apple", get(apple_login))
         .route("/auth/apple_callback", post(apple_callback))
         .route("/auth/apple/mobile", post(apple_mobile_auth))
-
 
         .route("/api/v3/blog", get(get_blog_posts))
         .route("/api/v3/blog/{slug}", get(get_blog_post_by_slug))

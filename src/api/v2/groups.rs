@@ -156,10 +156,6 @@ pub async fn update_display_order(
     Path(group_id): Path<String>,
     Json(payload): Json<UpdateDisplayOrderRequest>,
 ) -> Result<Json<UpdateDisplayOrderResponse>, AppError> {
-    tracing::info!(
-        "Starting gap-based display order update for group: {}",
-        group_id
-    );
 
     let InnerState { db, .. } = inner;
     let update_timeout = tokio::time::Duration::from_millis(5000);
@@ -169,18 +165,13 @@ pub async fn update_display_order(
         .map(|c| c.value().to_string())
         .unwrap_or_default();
 
-    tracing::debug!("Auth token length: {}", auth_token.len());
-
     if auth_token.is_empty() {
         tracing::warn!("Authentication failed: Missing auth token");
         return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
     }
 
-    tracing::debug!("Extracting email from auth token");
     let email = get_email_from_token(auth_token).await?;
-    tracing::info!("Successfully extracted email for user: {}", email);
 
-    // Get user ID first
     let user_id_query = r#"
         SELECT id FROM users WHERE email = $1
     "#;
@@ -194,7 +185,6 @@ pub async fn update_display_order(
     .await
     {
         Ok(Ok(id)) => {
-            tracing::debug!("Found user ID: {} for email: {}", id, email);
             id
         }
         Ok(Err(e)) => {
@@ -210,14 +200,13 @@ pub async fn update_display_order(
         }
     };
 
-    // Verify the user owns this group and get current info
     let verify_query = r#"
         SELECT g.id, g.display_order, g.nesting_level
         FROM groups g 
         WHERE g.id = $1 AND g.user_id = $2
     "#;
 
-    let (current_display_order, nesting_level) = match tokio::time::timeout(
+    let (_, nesting_level) = match tokio::time::timeout(
         update_timeout,
         sqlx::query_as::<_, (String, f64, i32)>(verify_query)
             .bind(&group_id)
@@ -251,13 +240,6 @@ pub async fn update_display_order(
         }
     };
 
-    tracing::debug!(
-        "Current display_order: {}, target display_order: {}, nesting_level: {}",
-        current_display_order,
-        payload.display_order,
-        nesting_level
-    );
-
     // Get neighboring groups for gap calculation
     let neighbors_query = r#"
         SELECT display_order
@@ -270,7 +252,7 @@ pub async fn update_display_order(
         update_timeout,
         sqlx::query_scalar::<_, f64>(neighbors_query)
             .bind(&user_id)
-            .bind(&nesting_level)
+            .bind(nesting_level)
             .fetch_all(&db),
     )
     .await
@@ -319,7 +301,6 @@ pub async fn update_display_order(
         group_id
     );
 
-    // Update the display order
     let update_query = r#"
         UPDATE groups 
         SET display_order = $1, updated_at = NOW() 
@@ -330,18 +311,13 @@ pub async fn update_display_order(
     match tokio::time::timeout(
         update_timeout,
         sqlx::query_scalar::<_, Option<String>>(update_query)
-            .bind(&final_display_order)
+            .bind(final_display_order)
             .bind(&group_id)
             .fetch_optional(&db),
     )
     .await
     {
         Ok(Ok(_)) => {
-            tracing::info!(
-                "Successfully updated display order for group {} to {:.2}",
-                group_id,
-                final_display_order
-            );
             let groups_pattern = format!("user:{}:groups:*", user_id);
             if let Err(e) = inner.redis_cache.del_pattern(&groups_pattern).await {
                 tracing::warn!("update_display_order: redis DEL groups error: {:?}", e);
@@ -378,7 +354,6 @@ pub async fn create_group(
     State(inner): State<InnerState>,
     Json(payload): Json<CreateGroupRequest>,
 ) -> Result<Json<CreateGroupResponse>, AppError> {
-    tracing::info!("Starting to create new group with name: {}", payload.name);
 
     let InnerState { db, .. } = inner;
     let create_timeout = tokio::time::Duration::from_millis(5000);
@@ -388,20 +363,15 @@ pub async fn create_group(
         .map(|c| c.value().to_string())
         .unwrap_or_default();
 
-    tracing::debug!("Auth token length: {}", auth_token.len());
-
     if auth_token.is_empty() {
         tracing::warn!("Authentication failed: Missing auth token");
         return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
     }
 
-    tracing::debug!("Extracting email from auth token");
     let user_id = get_user_id_from_token(auth_token).await?;
-    tracing::info!("Successfully extracted user_id for user: {}", user_id);
 
     enforce_group_creation_limit(&db, &user_id, payload.parent_id.is_some()).await?;
 
-    // Validate parent group if provided
     if let Some(parent_id) = &payload.parent_id {
         let verify_parent_query = r#"
             SELECT g.id, g.nesting_level 
@@ -420,11 +390,6 @@ pub async fn create_group(
         .await
         {
             Ok(Ok(Some((_, nesting_level)))) => {
-                tracing::debug!(
-                    "Parent group {} validated successfully with nesting level: {:?}",
-                    parent_id,
-                    nesting_level
-                );
                 Some(nesting_level.unwrap_or(0))
             }
             Ok(Ok(None)) => {
@@ -451,7 +416,6 @@ pub async fn create_group(
             }
         };
 
-        // Validate nesting level (prevent too deep nesting)
         if let Some(parent_nesting) = parent_info {
             if parent_nesting >= 5 {
                 tracing::warn!(
@@ -465,17 +429,9 @@ pub async fn create_group(
         }
     }
 
-    // Generate new group ID
     let group_id = Uuid::new_v4().to_string();
-    tracing::debug!(
-        "Generated new group ID: {} and parent ID: {:?}",
-        group_id,
-        payload.parent_id
-    );
 
-    // Calculate nesting level and display order
     let (nesting_level, display_order) = if let Some(parent_id) = &payload.parent_id {
-        // Get parent's nesting level and max display order for siblings
         let parent_info_query = r#"
             SELECT g.nesting_level, COALESCE(MAX(g2.display_order), 0.0) + 1.0 as next_order
             FROM groups g
@@ -496,11 +452,6 @@ pub async fn create_group(
             Ok(Ok((parent_nesting, max_order))) => {
                 let nesting = parent_nesting.unwrap_or(0) + 1;
                 let order = max_order.unwrap_or(1.0);
-                tracing::debug!(
-                    "Calculated nesting level: {} and display order: {} for subgroup",
-                    nesting,
-                    order
-                );
                 (nesting, order)
             }
             Ok(Err(e)) => {
@@ -546,14 +497,9 @@ pub async fn create_group(
             }
         };
 
-        tracing::debug!(
-            "Calculated display order: {} for top-level group",
-            next_order
-        );
         (0, next_order)
     };
 
-    // Insert the new group
     let insert_query = r#"
         INSERT INTO groups (id, name, icon, user_id, description, category, parent_id, nesting_level, display_order, enable_groupshelf)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -570,20 +516,14 @@ pub async fn create_group(
             .bind(&payload.description)
             .bind(&payload.category)
             .bind(&payload.parent_id)
-            .bind(&nesting_level)
-            .bind(&display_order)
-            .bind(&payload.enable_groupshelf)
+            .bind(nesting_level)
+            .bind(display_order)
+            .bind(payload.enable_groupshelf)
             .fetch_one(&db),
     )
     .await
     {
         Ok(Ok(group)) => {
-            tracing::info!(
-                "Successfully created group {} with name '{}' for user_id {}",
-                group_id,
-                payload.name,
-                user_id
-            );
             group
         }
         Ok(Err(e)) => {
@@ -636,7 +576,6 @@ pub async fn delete_group(
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<UpdateDisplayOrderResponse>, AppError> {
-    tracing::info!("Starting to delete group with cascade: {}", group_id);
 
     let InnerState { db, .. } = inner;
     let delete_timeout = tokio::time::Duration::from_millis(10000);
@@ -651,11 +590,8 @@ pub async fn delete_group(
         return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
     }
 
-    tracing::debug!("Extracting email from auth token");
     let email = get_email_from_token(auth_token).await?;
-    tracing::info!("Deleting group {} for user: {}", group_id, email);
 
-    // Get user ID first
     let user_id_query = r#"
         SELECT id FROM users WHERE email = $1
     "#;
@@ -669,7 +605,6 @@ pub async fn delete_group(
     .await
     {
         Ok(Ok(id)) => {
-            tracing::debug!("Found user ID: {} for email: {}", id, email);
             id
         }
         Ok(Err(e)) => {
@@ -685,7 +620,6 @@ pub async fn delete_group(
         }
     };
 
-    // Verify the user owns this group
     let verify_query = r#"
         SELECT id FROM groups WHERE id = $1 AND user_id = $2
     "#;
@@ -726,7 +660,6 @@ pub async fn delete_group(
         )));
     }
 
-    // Get all child groups recursively using CTE
     let get_children_query = r#"
         WITH RECURSIVE child_groups AS (
             SELECT id, parent_id FROM groups WHERE id = $1 AND user_id = $2
@@ -749,11 +682,6 @@ pub async fn delete_group(
     .await
     {
         Ok(Ok(ids)) => {
-            tracing::info!(
-                "Found {} child groups to delete for group {}",
-                ids.len(),
-                group_id
-            );
             ids
         }
         Ok(Err(e)) => {
@@ -769,7 +697,6 @@ pub async fn delete_group(
         }
     };
 
-    // Start a transaction
     let mut tx = db.begin().await?;
 
     // Delete all channels associated with the main group and its child groups
@@ -787,13 +714,7 @@ pub async fn delete_group(
         .bind(&all_group_ids_to_delete);
 
         match tokio::time::timeout(delete_timeout, delete_channels.execute(&mut *tx)).await {
-            Ok(Ok(result)) => {
-                tracing::info!(
-                    "Successfully deleted {} channels for groups: {:?}",
-                    result.rows_affected(),
-                    all_group_ids_to_delete
-                );
-            }
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 tracing::error!("Database error while deleting channels: {:?}", e);
                 tx.rollback().await?;
@@ -815,16 +736,8 @@ pub async fn delete_group(
         let delete_share_links = sqlx::query("DELETE FROM share_links WHERE group_id = ANY($1)")
             .bind(&all_group_ids_to_delete);
 
-        tracing::debug!("Deleting share links for groups: {:?}", all_group_ids_to_delete);
-
         match tokio::time::timeout(delete_timeout, delete_share_links.execute(&mut *tx)).await {
-            Ok(Ok(result)) => {
-                tracing::info!(
-                    "Successfully deleted {} share links for groups: {:?}",
-                    result.rows_affected(),
-                    all_group_ids_to_delete
-                );
-            }
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 tracing::error!("Database error while deleting share links: {:?}", e);
                 tx.rollback().await?;
@@ -848,13 +761,7 @@ pub async fn delete_group(
             .bind(&child_group_ids);
 
         match tokio::time::timeout(delete_timeout, delete_children.execute(&mut *tx)).await {
-            Ok(Ok(result)) => {
-                tracing::info!(
-                    "Successfully deleted {} child groups for group {}",
-                    result.rows_affected(),
-                    group_id
-                );
-            }
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 tracing::error!("Database error while deleting child groups: {:?}", e);
                 tx.rollback().await?;
@@ -871,7 +778,6 @@ pub async fn delete_group(
         }
     }
 
-    // Delete the main group
     let delete_main_query = r#"
         DELETE FROM groups WHERE id = $1 AND user_id = $2
     "#;
@@ -887,12 +793,6 @@ pub async fn delete_group(
     {
         Ok(Ok(result)) => {
             if result.rows_affected() > 0 {
-                tracing::info!(
-                    "Successfully deleted group {} and {} child groups for user {}",
-                    group_id,
-                    child_group_ids.len(),
-                    email
-                );
 
                 let groups_pattern = format!("user:{}:groups:*", user_id);
                 if let Err(e) = inner.redis_cache.del_pattern(&groups_pattern).await {
@@ -953,7 +853,6 @@ pub async fn get_group_by_id(
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<GetGroupResponse>, AppError> {
-    tracing::info!("Starting to fetch group by ID: {}", group_id);
 
     let InnerState { db, redis_cache, .. } = inner.clone();
     let fetch_timeout = tokio::time::Duration::from_millis(5000);
@@ -963,18 +862,13 @@ pub async fn get_group_by_id(
         .map(|c| c.value().to_string())
         .unwrap_or_default();
 
-    tracing::debug!("Auth token length: {}", auth_token.len());
-
     if auth_token.is_empty() {
         tracing::warn!("Authentication failed: Missing auth token");
         return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
     }
 
-    tracing::debug!("Extracting user ID from auth token");
     let user_id = get_user_id_from_token(auth_token.clone()).await?;
-    tracing::info!("Successfully extracted user ID for user: {}", user_id);
 
-    // Query to get the group by ID and verify user ownership
     let group_query = r#"
         SELECT DISTINCT g.*
         FROM groups g
@@ -982,7 +876,6 @@ pub async fn get_group_by_id(
         WHERE g.id = $1 AND (g.user_id = $2 OR gm.user_id = $2)
     "#;
 
-    tracing::debug!("Executing database query to fetch group by ID");
     let mut group = match tokio::time::timeout(
         fetch_timeout,
         sqlx::query_as::<_, Group>(group_query)
@@ -993,11 +886,6 @@ pub async fn get_group_by_id(
     .await
     {
         Ok(Ok(Some(group))) => {
-            tracing::info!(
-                "Successfully fetched group {} for user: {}",
-                group_id,
-                user_id
-            );
             group
         }
         Ok(Ok(None)) => {
@@ -1048,11 +936,6 @@ pub async fn get_group_by_id(
         tracing::warn!("get_group_by_id: redis DEL groupshelf error: {:?}", e);
     }
 
-    tracing::debug!(
-        "Returning group {} with {:?} channels to client",
-        group_id,
-        group.channel_count
-    );
     Ok(Json(GetGroupResponse { success: true, message: "Group fetched successfully".to_string(), data: group }))
 }
 
@@ -1067,7 +950,6 @@ pub async fn update_group(
     Path(group_id): Path<String>,
     Json(payload): Json<UpdateGroupRequest>,
 ) -> Result<Json<CreateGroupResponse>, AppError> {
-    tracing::info!("Starting to update group ID: {}", group_id);
 
     let InnerState { db, .. } = inner;
     let update_timeout = tokio::time::Duration::from_millis(10000);
@@ -1082,14 +964,10 @@ pub async fn update_group(
         return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
     }
 
-    tracing::debug!("Extracting email from auth token");
     let email = get_email_from_token(auth_token.clone()).await?;
-    tracing::info!("Updating group {} for user: {}", group_id, email);
 
     let user_id = get_user_id_from_token(auth_token.clone()).await?;
-    tracing::info!("Successfully extracted user ID for user: {}", user_id);
 
-    // Verify the user owns this group
     let verify_query = r#"
         SELECT id
         FROM groups g
@@ -1141,7 +1019,6 @@ pub async fn update_group(
         )));
     }
 
-    // Validate parent group if provided
     if let Some(parent_id) = &payload.parent_id {
         if parent_id != "none" {
             let parent_verify_query = r#"
@@ -1182,7 +1059,6 @@ pub async fn update_group(
         }
     }
 
-    // Update the group
     let update_query = r#"
         UPDATE groups g
             SET
@@ -1216,14 +1092,13 @@ pub async fn update_group(
             .bind(&payload.category)
             .bind(&payload.icon)
             .bind(&payload.parent_id)
-            .bind(&payload.enable_groupshelf)
+            .bind(payload.enable_groupshelf)
             .bind(&user_id)
             .fetch_one(&db),
     )
     .await
     {
         Ok(Ok(group)) => {
-            tracing::info!("Successfully updated group {} for user {}", group_id, email);
             group
         }
         Ok(Err(e)) => {

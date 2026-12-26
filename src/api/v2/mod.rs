@@ -23,7 +23,6 @@ use crate::api::common::middleware::auth_middleware;
 /// Creates the V2 API router
 #[tracing::instrument(name = "create_v2_router", skip(state))]
 pub fn create_v2_router(state: InnerState) -> Router<InnerState> {
-    tracing::info!("Creating V2 API router");
     
     Router::new()
         .route("/api/v2/groups", get(groups::all_groups))

@@ -58,13 +58,11 @@ pub async fn discord_callback(
     Query(query): Query<AuthRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     crate::api::v1::oauth::verify_state(&cookies, query.state.as_deref())?;
-    tracing::info!("Processing Discord OAuth callback");
 
     let InnerState {
         db, oauth_clients, redis_cache, ..
     } = inner;
 
-    tracing::debug!("Exchanging authorization code for access token");
     let token = oauth_clients
         .discord
         .exchange_code(AuthorizationCode::new(query.code))
@@ -81,10 +79,7 @@ pub async fn discord_callback(
     let access_token = &token.access_token().secret();
     let refresh_token = token.refresh_token().map(|t| t.secret()).map_or("", |v| v);
 
-    tracing::debug!("Successfully obtained Discord access token");
-
     let user_profile = fetch_user_profile(access_token, &OAuthProvider::Discord, &inner.http_client).await?;
-    tracing::info!("Fetched Discord user profile for: {}", user_profile.email);
 
     let expires_at = crate::api::v1::auth::calculate_token_expiry(token.expires_in()).await;
 
@@ -102,7 +97,7 @@ pub async fn discord_callback(
         get_email_from_token(auth_token).await?
     };
 
-    let user_id = match get_user_id_from_email(&db, &email).await {
+    let _user_id = match get_user_id_from_email(&db, &email).await {
         Ok(id) => id,
         Err(AppError::NotFound(_)) => {
             tracing::info!("User not found for email {}. Creating user from Discord callback.", email);
@@ -124,8 +119,6 @@ pub async fn discord_callback(
         Err(e) => return Err(e),
     };
 
-    tracing::info!("Updating user session for: {:?} and original_email {:?}", email, original_email);
-
     update_user_session(
         &db,
         &email,
@@ -137,16 +130,9 @@ pub async fn discord_callback(
     )
     .await?;
 
-    tracing::info!(
-        "Discord OAuth callback completed successfully for: {}",
-        email
-    );
-
     // Redirect to your frontend with success
     let frontend_url =
         std::env::var("GROUPIFY_HOST").unwrap_or_else(|_| "https://nestfeed.app".to_string());
-
-    tracing::debug!("Generating JWT token for user: {} and original_email: {}", email, original_email);
 
     let user_id = get_user_id_from_email(&db, &email).await?;
 
@@ -154,9 +140,7 @@ pub async fn discord_callback(
         &email,
         &user_id,
     )?;
-    tracing::debug!("JWT token generated successfully");
 
-    tracing::debug!("Retrieving GROUPIFY_HOST environment variable");
     let domain = std::env::var("GROUPIFY_HOST").map_err(|e| {
         tracing::error!("GROUPIFY_HOST environment variable not set: {:?}", e);
         AppError::Unexpected(anyhow::anyhow!(e).context("GROUPIFY_HOST env var not set"))
@@ -190,16 +174,12 @@ pub async fn discord_callback(
             let parts: Vec<&str> = state.splitn(2, '-').collect();
             if parts.len() == 2 {
                 let origin_value = parts[1];
-                url = format!("{}{}", url, format!("&origin={}", origin_value));
+                url = format!("{url}&origin={origin_value}");
             }
         }
         url
     };
 
-    tracing::info!(
-        "Discord OAuth callback completed successfully for: {}",
-        user_profile.email
-    );
     Ok(Redirect::to(&redirect_url))
 }
 
@@ -222,13 +202,11 @@ pub async fn check_discord_session(
     State(inner): State<InnerState>,
     cookies: Cookies,
 ) -> Result<Json<ApiResponse<SocialLoginSessionStatus>>, AppError> {
-    tracing::info!("Checking Discord session status");
 
     let InnerState { db, .. } = inner;
 
     let auth_token = cookies
-        .get("auth-token")
-        .and_then(|cookie| Some(cookie.value().to_string()))
+        .get("auth-token").map(|cookie| cookie.value().to_string())
         .ok_or_else(|| {
             tracing::warn!("No auth token found in cookies");
             AppError::Authentication(anyhow::anyhow!("No authentication token"))
@@ -236,10 +214,8 @@ pub async fn check_discord_session(
 
     let email = crate::api::v1::user::get_email_from_token(auth_token).await?;
 
-    tracing::info!("Checking Discord session for user: {}", email);
-
     let session: Option<Session> = sqlx::query_as::<_, Session>(
-        "SELECT * FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'discord'",
+        "SELECT expires_at FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'discord'",
     )
     .bind(&email)
     .fetch_optional(&db)
@@ -279,13 +255,11 @@ pub async fn disconnect_discord(
     State(inner): State<InnerState>,
     cookies: Cookies,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
-    tracing::info!("Disconnecting Discord session");
 
     let InnerState { db, .. } = inner;
 
     let auth_token = cookies
-        .get("auth-token")
-        .and_then(|cookie| Some(cookie.value().to_string()))
+        .get("auth-token").map(|cookie| cookie.value().to_string())
         .ok_or_else(|| {
             tracing::warn!("No auth token found in cookies");
             AppError::Authentication(anyhow::anyhow!("No authentication token"))

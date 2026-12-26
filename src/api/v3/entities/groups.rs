@@ -40,14 +40,6 @@ pub struct Model {
         on_delete = "NoAction"
     )]
     pub groups: HasOne<Entity>,
-    #[sea_orm(
-        belongs_to,
-        from = "user_id",
-        to = "id",
-        on_update = "NoAction",
-        on_delete = "NoAction"
-    )]
-    pub links: HasOne<super::links::Entity>,
     #[sea_orm(has_many)]
     pub share_links: HasMany<super::share_links::Entity>,
 }

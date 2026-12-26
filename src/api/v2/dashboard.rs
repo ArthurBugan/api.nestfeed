@@ -33,7 +33,6 @@ pub async fn get_dashboard_total(
 
     let user_id = match get_user_id_from_token(auth_token).await {
         Ok(user_id) => {
-            tracing::debug!("dashboard_total: Successfully extracted user_id from token");
             user_id
         }
         Err(e) => {
@@ -41,7 +40,7 @@ pub async fn get_dashboard_total(
                 "dashboard_total: Failed to extract user_id from token: {:?}",
                 e
             );
-            return Err(AppError::from(e));
+            return Err(e);
         }
     };
 

@@ -29,25 +29,8 @@ pub struct AuthQueryParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AppleFullName {
-    pub family_name: Option<String>,
-    pub given_name: Option<String>,
-    pub middle_name: Option<String>,
-    pub name_prefix: Option<String>,
-    pub name_suffix: Option<String>,
-    pub nickname: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AppleMobileAuthRequest {
-    pub authorization_code: String,
-    pub email: Option<String>,
-    pub full_name: Option<AppleFullName>,
     pub identity_token: String,
-    pub real_user_status: i32,
-    pub state: Option<String>,
-    pub user: String,
 }
 
 fn is_mobile_browser(headers: &HeaderMap) -> bool {
@@ -72,7 +55,6 @@ pub async fn apple_callback(
     Form(query): Form<AuthRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     crate::api::v1::oauth::verify_state(&cookies, query.state.as_deref())?;
-    tracing::info!("Processing Apple OAuth callback");
 
     let InnerState {
         db,
@@ -82,7 +64,6 @@ pub async fn apple_callback(
         ..
     } = inner;
 
-    tracing::debug!("Exchanging authorization code for access token");
     let token = exchange_apple_code(&oauth_clients.apple, &http_client, query.code.clone())
         .await
         .map_err(|e| {
@@ -104,8 +85,6 @@ pub async fn apple_callback(
         tracing::error!("No email in Apple id_token");
         AppError::Authentication(anyhow::anyhow!("No email in Apple id_token"))
     })?;
-
-    tracing::info!("Fetched Apple user email: {}", apple_email);
 
     let expires_at = crate::api::v1::auth::calculate_token_expiry(
         Some(std::time::Duration::from_secs(token.expires_in as u64))
@@ -192,13 +171,12 @@ pub async fn apple_callback(
             let parts: Vec<&str> = state.splitn(2, '-').collect();
             if parts.len() == 2 {
                 let origin_value = parts[1];
-                url = format!("{}{}", url, format!("&origin={}", origin_value));
+                url = format!("{url}&origin={origin_value}");
             }
         }
         url
     };
 
-    tracing::info!("Apple OAuth callback completed successfully for: {}", email);
     Ok(Redirect::to(&redirect_url))
 }
 
@@ -222,7 +200,6 @@ pub async fn apple_mobile_auth(
     State(inner): State<InnerState>,
     Json(payload): Json<AppleMobileAuthRequest>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
-    tracing::info!("Processing Apple Mobile OAuth callback");
 
     let InnerState {
         db,
@@ -237,8 +214,6 @@ pub async fn apple_mobile_auth(
     let apple_email = apple_claims.email.ok_or_else(|| {
         AppError::Authentication(anyhow::anyhow!("No email in Apple identity token"))
     })?;
-
-    tracing::info!("Fetched Apple user email: {}", apple_email);
 
     let user_id = match get_user_id_from_email(&db, &apple_email).await {
         Ok(id) => id,
@@ -275,6 +250,5 @@ pub async fn apple_mobile_auth(
         tracing::warn!("apple_mobile_auth: redis DEL channels error: {:?}", e);
     }
 
-    tracing::info!("Apple Mobile OAuth callback completed successfully for: {}", apple_email);
     Ok(Json(ApiResponse::success(jwt_token)))
 }

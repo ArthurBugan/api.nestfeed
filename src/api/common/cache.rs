@@ -20,12 +20,6 @@ impl RedisCache {
         Ok(())
     }
 
-    pub async fn del(&self, key: &str) -> anyhow::Result<()> {
-        let mut conn = self.pool.get().await?;
-        conn.del::<_, ()>(key).await?;
-        Ok(())
-    }
-
     pub async fn del_pattern(&self, pattern: &str) -> anyhow::Result<()> {
         let mut conn = self.pool.get().await?;
         let keys: Vec<String> = conn.keys(pattern).await?;

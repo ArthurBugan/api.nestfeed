@@ -11,7 +11,7 @@ use crate::{
         common::ApiResponse,
         v1::user::get_user_id_from_token,
         v3::entities::{
-            groups, subscription_plans, subscription_plans_users, users, youtube_channels,
+            subscription_plans, subscription_plans_users, users,
         },
     },
     errors::AppError,
@@ -53,8 +53,7 @@ pub async fn me(
 
     // 1. Auth token
     let auth_token = cookies
-        .get("auth-token")
-        .and_then(|cookie| Some(cookie.value().to_string()))
+        .get("auth-token").map(|cookie| cookie.value().to_string())
         .ok_or_else(|| {
             tracing::warn!("No auth token found in cookies");
             AppError::Authentication(anyhow::anyhow!("No authentication token"))
@@ -113,15 +112,10 @@ pub async fn me(
     let current = subscription_plans_users.into_iter().find(|(sub_user, _)| {
         sub_user
             .ended_at
-            .map_or(true, |end_date| end_date > Utc::now().fixed_offset())
+            .is_none_or(|end_date| end_date > Utc::now().fixed_offset())
     });
 
     if let Some((active_subscription, Some(plan))) = current {
-        println!(
-            "Current plan: {:?}, active subscription: {:?}",
-            plan, active_subscription
-        );
-
         return Ok(Json(ApiResponse::success(User {
             id: user.id,
             email: user.email,

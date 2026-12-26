@@ -4,7 +4,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tracing::{debug, error, info};
+use tracing::{error, info};
 use chrono::{Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 use tower_cookies::Cookies;
@@ -89,7 +89,6 @@ pub async fn create_checkout_session(
     State(inner): State<InnerState>,
     Json(payload): Json<CreateCheckoutSessionRequest>,
 ) -> Result<Json<ApiResponse<CheckoutSessionResponse>>, AppError> {
-    info!("Creating checkout session for user: {} - plan: {}", user_id, payload.plan_name);
     
     let is_mobile = headers.get("user-agent")
         .and_then(|v| v.to_str().ok())
@@ -120,9 +119,7 @@ pub async fn create_checkout_session(
         }
     };
 
-    // Create Dodo client (shared, pooled http client from app state)
     let client = inner.http_client;
-    // Prepare the request to Dodo API
     let mut request_body = serde_json::json!({
         "product_cart": [{
             "product_id": product_id,
@@ -166,7 +163,6 @@ pub async fn create_checkout_session(
 
         if let Some(sub) = existing_customer {
             if let Some(ref customer_id) = sub.external_customer_id {
-                info!("Using existing Dodo customer: {}", customer_id);
                 request_body["customer"] = serde_json::json!({
                     "customer_id": customer_id,
                     "email": user.email,
@@ -190,7 +186,6 @@ pub async fn create_checkout_session(
         }
     }
 
-    // Get Dodo API credentials from environment
     let dodo_api_key = std::env::var("DODO_API_KEY")
         .map_err(|_| AppError::BadRequest("DODO_API_KEY not set".to_string()))?;
     
@@ -202,8 +197,6 @@ pub async fn create_checkout_session(
     
     let checkout_url = std::env::var("DODO_CHECKOUT")
         .unwrap_or_else(|_| format!("{}{}", url, "/checkouts"));
-
-    debug!("Dodo checkout session request: {:?}", request_body);
 
     let response = client
         .post(format!("{}{}", url, "/checkouts"))
@@ -230,8 +223,6 @@ pub async fn create_checkout_session(
         AppError::BadRequest("Failed to parse checkout session response".to_string())
     })?;
 
-    debug!("Dodo checkout session response: {:?}", dodo_response);
-
     let session_id = dodo_response.get("session_id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| {
@@ -246,8 +237,6 @@ pub async fn create_checkout_session(
 
     let checkout_url = format!("{}/session/{}", checkout_url, session_id);
 
-    info!("Successfully created checkout session: {} for user: {}", session_id, user_id);
-
     Ok(Json(ApiResponse::success(CheckoutSessionResponse {
         session_id,
         checkout_url,
@@ -261,7 +250,6 @@ async fn activate_subscription_from_dodo_webhook(
     inner: &InnerState,
     payload: &DodoWebhookPayload,
 ) -> Result<(), AppError> {
-    // Extract user_id from metadata
     let user_id = payload.data.metadata.as_ref()
         .and_then(|m| m.get("user_id"))
         .and_then(|v| v.as_str())
@@ -270,7 +258,6 @@ async fn activate_subscription_from_dodo_webhook(
             AppError::BadRequest("User ID not found in webhook metadata".to_string())
         })?;
     
-    // Extract plan_name from metadata and map to database plan names
     let dodo_plan_name = payload.data.metadata.as_ref()
         .and_then(|m| m.get("plan_name"))
         .and_then(|v| v.as_str())
@@ -279,7 +266,6 @@ async fn activate_subscription_from_dodo_webhook(
             AppError::BadRequest("Plan name not found in webhook metadata".to_string())
         })?;
     
-    // Map Dodo plan names to database plan names
     let db_plan_name = match dodo_plan_name {
         "Basic" => "Groupify Basic Monthly",
         "Pro" => "Groupify Pro Monthly",
@@ -364,7 +350,7 @@ async fn activate_subscription_from_dodo_webhook(
         .map_err(AppError::SeaORM)?;
 
     // End all existing active subscriptions
-    for mut existing_sub in existing_subscriptions {
+    for existing_sub in existing_subscriptions {
         info!("Ending existing subscription {} for user {}", existing_sub.id, user.id);
         
         let mut active_model: subscription_plans_users::ActiveModel = existing_sub.into();
@@ -378,7 +364,6 @@ async fn activate_subscription_from_dodo_webhook(
         "Assigning plan {} to user {} from Dodo subscription",
         subscription_plan.name, user.email
     );
-    
 
     let new_subscription_user = subscription_plans_users::ActiveModel {
         user_id: Set(user.id.clone()),
@@ -398,8 +383,6 @@ async fn activate_subscription_from_dodo_webhook(
         .map_err(AppError::SeaORM)?;
 
     txn.commit().await.map_err(AppError::SeaORM)?;
-    
-    info!("Subscription successfully activated for user {} from Dodo webhook", user_id);
 
     Ok(())
 }
@@ -455,7 +438,6 @@ pub async fn handle_dodo_subscription_webhook(
     let payload: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| AppError::BadRequest("Invalid webhook payload".to_string()))?;
     let event_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    info!("Received Dodo webhook event: {}", event_type);
 
     match event_type.as_str() {
         "subscription.active" | "subscription.renewed" => {
@@ -489,7 +471,6 @@ pub async fn handle_dodo_subscription_webhook(
                             let mut active_model: subscription_plans_users::ActiveModel = existing_sub.into();
                             active_model.external_customer_id = Set(Some(cus_id.to_string()));
                             active_model.update(db).await.map_err(AppError::SeaORM)?;
-                            info!("Updated external_customer_id for subscription {}", sub_id);
                         }
                     } else {
                         let user_id = data.get("metadata").and_then(|m| m.get("user_id")).and_then(|v| v.as_str());
@@ -535,7 +516,6 @@ pub async fn handle_dodo_subscription_webhook(
                             };
 
                             new_sub.insert(db).await.map_err(AppError::SeaORM)?;
-                            info!("Created subscription from payment.succeeded webhook for user {}", uid);
                         }
                     }
                 }
@@ -570,7 +550,6 @@ pub async fn cancel_subscription(
     
     info!("Canceling subscription for user: {}", user_id);
     
-    // Find active subscription
     let active_subscriptions = subscription_plans_users::Entity::find()
         .filter(subscription_plans_users::Column::UserId.eq(user_id.clone()))
         .filter(subscription_plans_users::Column::EndedAt.is_null())
@@ -590,10 +569,7 @@ pub async fn cancel_subscription(
             error!("No external subscription ID found for user: {}", user_id);
             AppError::BadRequest("No external subscription ID found".to_string())
         })?;
-    
-    info!("Calling Dodo API to cancel subscription: {}", external_subscription_id);
-    
-    // Call Dodo API to cancel subscription
+
     let client = inner.http_client;
     let dodo_api_key = std::env::var("DODO_API_KEY")
         .map_err(|_| AppError::BadRequest("DODO_API_KEY not set".to_string()))?;
@@ -632,10 +608,7 @@ pub async fn cancel_subscription(
             error_text
         )));
     }
-    
-    info!("Dodo API subscription canceled successfully");
-    
-    // Fetch subscription details from Dodo to get the expiration date
+
     let dodo_get_url = format!("{}/subscriptions/{}", url, external_subscription_id);
     
     let get_response = client
@@ -672,16 +645,14 @@ pub async fn cancel_subscription(
         })?;
     
     // End all active subscriptions in local database with the expiration date
-    for mut subscription in active_subscriptions {
+    for subscription in active_subscriptions {
         info!("Ending local subscription {} for user {} at {}", subscription.id, user_id, expires_at);
         
         let mut active_model: subscription_plans_users::ActiveModel = subscription.into();
         active_model.ended_at = Set(Some(expires_at_date));
         active_model.update(db).await.map_err(AppError::SeaORM)?;
     }
-    
-    info!("Successfully canceled subscription for user: {}", user_id);
-    
+
     Ok(Json(ApiResponse::success("Subscription canceled successfully".to_string())))
 }
 #[cfg(test)]

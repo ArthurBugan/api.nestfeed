@@ -36,89 +36,6 @@ pub struct PaginationInfo {
     pub total_pages: i32,
 }
 
-/// Anime for API responses
-#[derive(Debug, Serialize, Deserialize, FromRow, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct Anime {
-    pub id: String,
-    pub external_id: Option<String>,
-    pub slug_title: Option<String>,
-    pub title: String,
-    pub description: Option<String>,
-    pub promo_title: Option<String>,
-    pub promo_description: Option<String>,
-    pub last_public: NaiveDateTime,
-    #[sqlx(rename = "type")]
-    pub r#type: Option<String>,
-    pub channel_id: Option<String>,
-    #[sqlx(rename = "new")]
-    pub is_new: Option<bool>,
-    pub average_rating: Option<f64>,
-    pub total_ratings: Option<i32>,
-    pub poster_image_url: Option<String>,
-    pub wide_image_url: Option<String>,
-    pub audio_locales: Option<Vec<String>>,
-    pub subtitle_locales: Option<Vec<String>>,
-    pub content_descriptors: Option<Vec<String>>,
-    pub maturity_ratings: Option<Vec<String>>,
-    pub extended_maturity_level: Option<String>,
-    pub extended_maturity_rating: Option<String>,
-    pub rating_system: Option<String>,
-    pub episode_count: Option<i32>,
-    pub season_count: Option<i32>,
-    pub launch_year: Option<i32>,
-    pub is_dubbed: Option<bool>,
-    pub is_subbed: Option<bool>,
-    pub is_mature: Option<bool>,
-    pub is_simulcast: Option<bool>,
-    pub tenant_categories: Option<Vec<String>>,
-    pub group_name: Option<String>,
-    pub group_icon: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PatchAnimeRequest {
-    pub id: String,
-    pub external_id: Option<String>,
-    pub slug_title: Option<String>,
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub promo_title: Option<String>,
-    pub promo_description: Option<String>,
-    pub last_public: Option<NaiveDateTime>,
-    #[serde(rename = "type")]
-    pub r#type: Option<String>,
-    pub channel_id: Option<String>,
-    #[serde(rename = "new")]
-    pub is_new: Option<bool>,
-    pub average_rating: Option<f64>,
-    pub total_ratings: Option<i32>,
-    pub poster_image_url: Option<String>,
-    pub wide_image_url: Option<String>,
-    pub audio_locales: Option<Vec<String>>,
-    pub subtitle_locales: Option<Vec<String>>,
-    pub content_descriptors: Option<Vec<String>>,
-    pub maturity_ratings: Option<Vec<String>>,
-    pub extended_maturity_level: Option<String>,
-    pub extended_maturity_rating: Option<String>,
-    pub rating_system: Option<String>,
-    pub episode_count: Option<i32>,
-    pub season_count: Option<i32>,
-    pub launch_year: Option<i32>,
-    pub is_dubbed: Option<bool>,
-    pub is_subbed: Option<bool>,
-    pub is_mature: Option<bool>,
-    pub is_simulcast: Option<bool>,
-    pub tenant_categories: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PatchAnimesBatchRequest {
-    pub animes: Vec<PatchAnimeRequest>,
-}
-
 #[derive(Deserialize, Serialize, Debug, Clone, FromRow, FromQueryResult)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedAnime {
@@ -144,7 +61,7 @@ pub async fn all_animes(
     State(inner): State<InnerState>,
     Query(params): Query<AnimePaginationParams>,
 ) -> Result<Json<PaginatedAnimesResponse>, AppError> {
-    let start_time = std::time::Instant::now();
+    let _start_time = std::time::Instant::now();
     let InnerState { db, .. } = inner;
 
     let auth_token = cookies
@@ -159,7 +76,7 @@ pub async fn all_animes(
     let user_id = get_user_id_from_token(auth_token).await?;
 
     let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(25).max(1).min(100);
+    let limit = params.limit.unwrap_or(25).clamp(1, 100);
     let offset = (page - 1) * limit;
 
     let cache_key = format!(
@@ -173,7 +90,6 @@ pub async fn all_animes(
     let redis_cache = &inner.redis_cache;
     if let Ok(cached) = redis_cache.get_json::<PaginatedAnimesResponse>(&cache_key).await {
         if let Some(cached_response) = cached {
-            tracing::debug!("all_animes: returning cached page {}", page);
             return Ok(Json(cached_response));
         }
     }

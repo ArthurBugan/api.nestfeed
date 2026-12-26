@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use tower_cookies::Cookies;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, ExprTrait, 
+    ColumnTrait, DatabaseConnection, EntityTrait, 
     Iterable, QueryFilter, QuerySelect, RelationTrait, Set, TransactionTrait, JoinType
 };
 use sea_orm::sea_query::Expr;
@@ -57,13 +57,7 @@ pub async fn patch_channels_batch(
     let user_id = get_user_id_from_token(auth_token).await?;
     let incoming_ids: Vec<String> = payload.channels.iter().map(|c| c.id.clone()).collect();
 
-    let permission = check_group_channel_permission(&sea_db, &group_id, &user_id).await?;
-
-    // Check permission
-    match permission {
-        GroupChannelPermission::Owner | GroupChannelPermission::Editor | GroupChannelPermission::Admin => {},
-        _ => return Err(AppError::Permission(anyhow::anyhow!("Insufficient permissions"))),
-    }
+    check_group_channel_permission(&sea_db, &group_id, &user_id).await?;
 
     // Channels may be moved into other groups: the caller needs write access
     // to every destination, not just the group in the path.
@@ -111,7 +105,7 @@ pub async fn patch_channels_batch(
     for req in existing_channels_to_update {
         let cleaned_url = req.url.map(|u| u.replace("@", ""));
         
-        let update_result = channels::Entity::update_many()
+        channels::Entity::update_many()
             .col_expr(channels::Column::Name, Expr::value(req.name.unwrap_or_default()))
             .col_expr(channels::Column::Thumbnail, Expr::value(req.thumbnail.unwrap_or_default()))
             .col_expr(channels::Column::NewContent, Expr::value(Some(req.new_content.unwrap_or(false))))
@@ -125,10 +119,8 @@ pub async fn patch_channels_batch(
             .await
             .map_err(AppError::SeaORM)?;
 
-        tracing::debug!("Updated channel {}: {} rows affected", req.id, update_result.rows_affected);
     }
 
-    // Step 5: Insert new channels in batch
     if !new_channels_to_insert.clone().is_empty() {
         let new_active_models: Vec<channels::ActiveModel> = new_channels_to_insert.clone()
             .into_iter()
@@ -156,10 +148,8 @@ pub async fn patch_channels_batch(
             .await
             .map_err(AppError::SeaORM)?;
         
-        tracing::info!("Inserted {} new channels", new_channels_to_insert.clone().len());
     }
 
-    // Step 6: Commit transaction
     txn.commit().await.map_err(AppError::SeaORM)?;
 
     // Step 7: Fetch all updated channels in a single query
@@ -180,7 +170,6 @@ pub async fn patch_channels_batch(
         .await
         .map_err(AppError::SeaORM)?;
 
-    // Step 8: Batch Redis cache invalidation using del_pattern
     let patterns = vec![
         format!("user:{}:group:*", user_id),
         format!("user:{}:channels:*", user_id),
@@ -188,7 +177,7 @@ pub async fn patch_channels_batch(
     ];
     
     for pattern in patterns {
-        redis_cache.del_pattern(&pattern).await.map_err(|e| AppError::ExternalService(e))?;
+        redis_cache.del_pattern(&pattern).await.map_err(AppError::ExternalService)?;
     }
 
     Ok(Json(ApiResponse::success(updated_channels)))
@@ -201,7 +190,6 @@ async fn delete_missing_channels_by_group_id_txn(
     user_id: &str,
     incoming_channel_ids: &[String],
 ) -> Result<(), AppError> {
-    // Get existing IDs with a more efficient query
     let existing_ids: Vec<String> = channels::Entity::find()
         .select_only()
         .column(channels::Column::Id)
@@ -220,24 +208,14 @@ async fn delete_missing_channels_by_group_id_txn(
         .collect();
 
     if !to_delete.is_empty() {
-        tracing::info!(
-            "Found {} stale channels to delete for group {}",
-            to_delete.len(),
-            group_id
-        );
         
-        let result = channels::Entity::delete_many()
+        channels::Entity::delete_many()
             .filter(channels::Column::Id.is_in(to_delete))
             .filter(channels::Column::GroupId.eq(group_id))
             .exec(txn)
             .await
             .map_err(AppError::SeaORM)?;
 
-        tracing::info!(
-            "Deleted {} stale channels for group {}",
-            result.rows_affected,
-            group_id
-        );
     }
 
     Ok(())

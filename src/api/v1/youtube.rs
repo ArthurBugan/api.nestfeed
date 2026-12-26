@@ -83,7 +83,6 @@ pub async fn sync_channels_from_youtube(
     cookies: Cookies,
     State(inner): State<InnerState>,
 ) -> Result<Json<Value>, AppError> {
-    tracing::info!("Starting YouTube channel synchronization");
     let InnerState {
         db,
         oauth_clients,
@@ -91,7 +90,6 @@ pub async fn sync_channels_from_youtube(
         ..
     } = &inner;
 
-    tracing::debug!("Extracting auth token from cookies");
     let auth_token = cookies
         .get("auth-token")
         .map(|c| c.value().to_string())
@@ -102,12 +100,9 @@ pub async fn sync_channels_from_youtube(
         return Err(AppError::Authentication(anyhow::anyhow!("Missing auth token")));
     }
 
-    tracing::debug!("Getting email from auth token");
     let user_id = crate::api::v1::user::get_user_id_from_token(auth_token.clone()).await?;
     let email = get_email_from_token(auth_token).await?;
-    tracing::info!("Syncing YouTube channels for user: {}", email);
 
-    tracing::debug!("Querying session information from database");
     let bearer = sqlx::query(
         "SELECT * FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) and provider = 'google'",
     )
@@ -120,15 +115,12 @@ pub async fn sync_channels_from_youtube(
     })?;
 
     let expires_at: DateTime<Utc> = bearer.get("expires_at");
-    tracing::debug!("Session expires at: {}", expires_at);
 
     if expires_at < Local::now() {
         tracing::info!("Session expired, renewing token for user: {}", email);
         let _ = renew_token(db.clone(), oauth_clients.google.clone(), email.clone()).await;
-        tracing::debug!("Token renewal completed");
     }
 
-    tracing::debug!("Fetching updated session information");
     let bearer = sqlx::query(
         "SELECT * FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) and provider = 'google'",
     )
@@ -141,28 +133,19 @@ pub async fn sync_channels_from_youtube(
     })?;
 
     let session_id: String = bearer.get("session_id");
-    tracing::debug!("Using session ID for YouTube API requests");
 
     let req = http_client;
     let mut all_items = Vec::new();
     let mut next_page_token = None;
-    let mut page_count = 0;
 
-    tracing::info!("Starting paginated YouTube API requests");
     loop {
-        page_count += 1;
-        tracing::debug!("Processing page {} of YouTube subscriptions", page_count);
         
-        let mut url = format!(
-          "https://www.googleapis.com/youtube/v3/subscriptions?mine=true&maxResults=50&part=snippet,contentDetails"
-      );
+        let mut url = "https://www.googleapis.com/youtube/v3/subscriptions?mine=true&maxResults=50&part=snippet,contentDetails".to_string();
 
         if let Some(token) = &next_page_token {
             url.push_str(&format!("&pageToken={}", token));
-            tracing::debug!("Using page token for pagination");
         }
 
-        tracing::debug!("Sending request to YouTube API: {}", url);
         let channels_req = req
             .get(&url)
             .bearer_auth(&session_id)
@@ -178,35 +161,24 @@ pub async fn sync_channels_from_youtube(
             return Err(AppError::Validation(String::from("Could not get the channels list")));
         }
 
-        tracing::debug!("Parsing YouTube API response");
         let youtube_channel: CompleteYoutubeChannel = channels_req.json().await.map_err(|err| {
             tracing::error!("Failed to parse YouTube API response: {:?}", err);
             AppError::Validation(String::from("Could not parse the YouTube API response"))
         })?;
 
-        let items_count = youtube_channel.items.len();
-        tracing::debug!("Received {} items from YouTube API on page {}", items_count, page_count);
         all_items.extend(youtube_channel.items);
 
         if let Some(token) = youtube_channel.next_page_token {
             next_page_token = Some(token);
-            tracing::debug!("More pages available, continuing pagination");
         } else {
-            tracing::info!("Completed pagination, processed {} pages", page_count);
             break;
         }
     }
 
-    tracing::info!("Retrieved {} total YouTube subscriptions", all_items.len());
-
-    tracing::debug!("Converting YouTube API response to simplified channel format");
     let simplified_channels: Vec<YoutubeChannel> = all_items
         .into_iter()
-        .enumerate()
-        .map(|(index, item)| {
-            if index % 10 == 0 {
-                tracing::debug!("Processing channel {} of total", index + 1);
-            }
+        .map(|item| {
+            
             YoutubeChannel {
                 id: Some(item.id.clone()),
                 name: item.snippet.title.clone(),
@@ -216,8 +188,8 @@ pub async fn sync_channels_from_youtube(
                 updated_at: Some(Local::now().naive_utc()),
                 url: format!(
                     "{}{}",
-                    "@".to_string(),
-                    item.snippet.resource_id.channel_id.trim().to_string()
+                    "@",
+                    item.snippet.resource_id.channel_id.trim()
                 ),
                 new_content: item.content_details.new_item_count > 0,
             }
@@ -226,9 +198,7 @@ pub async fn sync_channels_from_youtube(
 
     tracing::info!("Converted {} channels to simplified format", simplified_channels.len());
 
-    tracing::debug!("Saving YouTube channels to database");
-    replace_youtube_channels(&inner, &user_id, &simplified_channels).await?;
-    tracing::info!("YouTube channel synchronization completed successfully");
+    let _ = replace_youtube_channels(&inner, &user_id, &simplified_channels).await?;
 
     Ok(Json(json!({ "success": "true" })))
 }

@@ -45,7 +45,7 @@ pub async fn all_animes_v3(
     let user_id = get_user_id_from_token(auth_token).await?;
 
     let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(25).max(1).min(100);
+    let limit = params.limit.unwrap_or(25).clamp(1, 100);
     let offset = (page - 1) * limit;
 
     let cache_key = format!(
@@ -249,8 +249,8 @@ pub async fn get_anime_v3(
             url: anime.url.clone(),
             group_name: anime.group_name.clone(),
             group_icon: anime.group_icon.clone(),
-            average_rating: anime.average_rating.clone(),
-            launch_year: anime.launch_year.clone(),
+            average_rating: anime.average_rating,
+            launch_year: anime.launch_year,
         };
 
         let _ = redis_cache.set_json(&cache_key, &response, 300).await;
@@ -284,8 +284,8 @@ pub async fn get_anime_v3(
             url: anime.url.clone(),
             group_name: anime.group_name.clone(),
             group_icon: anime.group_icon.clone(),
-            average_rating: anime.average_rating.clone(),
-            launch_year: anime.launch_year.clone(),
+            average_rating: anime.average_rating,
+            launch_year: anime.launch_year,
         };
 
         let _ = redis_cache.set_json(&cache_key, &response, 300).await;

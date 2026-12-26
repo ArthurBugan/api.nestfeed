@@ -2,7 +2,7 @@ use axum::{extract::{Query, State}, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct BlogQueryParams {
@@ -75,12 +75,10 @@ pub async fn get_blog_posts(
         query_params.insert("limit", limit.to_string());
     }
 
-    // Add pagination - Directus uses page parameter for pagination
     if let Some(page) = params.page {
         query_params.insert("page", page.to_string());
     }
 
-    // Add sorting by date_created descending
     query_params.insert("sort", "-date_created".to_string());
 
     let response: reqwest::Response = client
@@ -107,7 +105,6 @@ pub async fn get_blog_posts(
         axum::http::StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    // Extract data from Directus response
     let posts_data = directus_response["data"].as_array().ok_or_else(|| {
         error!(
             "Directus response missing or invalid 'data' field: {:?}",

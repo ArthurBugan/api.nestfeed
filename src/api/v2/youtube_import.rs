@@ -181,59 +181,6 @@ fn unescape_html(s: &str) -> String {
     s.replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">")
 }
 
-/// Finds `"needle":"<captured>"` (JSON-string double-escaped tolerated).
-fn find_json_string(html: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let mut idx = 0;
-    while let Some(i) = html[idx..].find(&needle) {
-        let at = idx + i;
-        let after = &html[at + needle.len()..];
-        let rest = after.trim_start();
-        if let Some(stripped) = rest.strip_prefix(":") {
-            let s = stripped.trim_start();
-            if let Some(s) = s.strip_prefix("\"") {
-                let mut out = String::new();
-                let mut chars = s.chars();
-                let mut closed = false;
-                while let Some(c) = chars.next() {
-                    match c {
-                        '\\' => {
-                            if let Some(n) = chars.next() {
-                                match n {
-                                    'n' => out.push('\n'),
-                                    '/' => out.push('/'),
-                                    '"' => out.push('"'),
-                                    '\\' => out.push('\\'),
-                                    'u' => {
-                                        // Take the next 4 hex digits if present.
-                                        let hex: String = chars.by_ref().take(4).collect();
-                                        if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                                            if let Some(c) = char::from_u32(cp) {
-                                                out.push(c);
-                                            }
-                                        }
-                                    }
-                                    other => out.push(other),
-                                }
-                            }
-                        }
-                        '"' => {
-                            closed = true;
-                            break;
-                        }
-                        other => out.push(other),
-                    }
-                }
-                if closed {
-                    return Some(unescape_html(&out));
-                }
-            }
-        }
-        idx = at + needle.len();
-    }
-    None
-}
-
 /// Parse YouTube count text such as `3.53M subscribers` / `1,234 videos`.
 fn parse_count_text(text: &str) -> Option<i64> {
     let num_part: String = text.chars().take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.').collect();
@@ -465,7 +412,6 @@ async fn user_google_token(inner: &InnerState, email: &str) -> Option<String> {
             if expires_at >= Utc::now() {
                 return Some(bearer.get("session_id"));
             }
-            tracing::debug!("youtube-import: google session expired, renewing");
             if renew_token(db.clone(), oauth_clients.google.clone(), email.to_string())
                 .await
                 .is_err()
@@ -483,13 +429,9 @@ async fn user_google_token(inner: &InnerState, email: &str) -> Option<String> {
                 }
             }
         }
-        Err(e) => {
-            tracing::debug!("youtube-import: no google session for {email}: {e}");
-            None
-        }
+        Err(_) => None,
     }
 }
-
 
 /// Resolve one playlist id into deduped channel drafts (owner of each video),
 /// plus the playlist title when the meta lookup works.
@@ -580,7 +522,7 @@ async fn resolve_playlist(
 
     // 3) Playlist title (cosmetic — naming the destination group).
     let title = match client
-        .get(&format!(
+        .get(format!(
             "https://www.googleapis.com/youtube/v3/playlists?part=snippet&id={playlist_id}"
         ))
         .bearer_auth(token)

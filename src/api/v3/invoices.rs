@@ -72,7 +72,7 @@ pub async fn get_invoice_history(
         .and_then(|s| s.external_customer_id.clone());
 
     let items = if let Some(ref cus_id) = customer_id {
-        let response = (&http_client)
+        let response = http_client
             .get(format!("{}/payments", base_url))
             .header("Authorization", format!("Bearer {}", dodo_api_key))
             .header("Content-Type", "application/json")

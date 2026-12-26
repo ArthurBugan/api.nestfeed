@@ -10,13 +10,13 @@ use axum::extract::MatchedPath;
 use axum::http::{Request, header};
 use axum::middleware::Next;
 use axum::response::Response;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use opentelemetry::global;
 use opentelemetry::metrics::{Counter, Histogram, UpDownCounter};
 use opentelemetry::KeyValue;
 use std::time::Instant;
 
-static REQUESTS_TOTAL: Lazy<Counter<u64>> = Lazy::new(|| {
+static REQUESTS_TOTAL: LazyLock<Counter<u64>> = LazyLock::new(|| {
     global::meter("groupify-http")
         .u64_counter("http.server.requests")
         .with_description("Total number of HTTP server requests")
@@ -24,7 +24,7 @@ static REQUESTS_TOTAL: Lazy<Counter<u64>> = Lazy::new(|| {
         .build()
 });
 
-static REQUEST_DURATION: Lazy<Histogram<f64>> = Lazy::new(|| {
+static REQUEST_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
     global::meter("groupify-http")
         .f64_histogram("http.server.duration")
         .with_description("Duration of HTTP server requests")
@@ -35,7 +35,7 @@ static REQUEST_DURATION: Lazy<Histogram<f64>> = Lazy::new(|| {
         .build()
 });
 
-static REQUEST_BODY_SIZE: Lazy<Histogram<u64>> = Lazy::new(|| {
+static REQUEST_BODY_SIZE: LazyLock<Histogram<u64>> = LazyLock::new(|| {
     global::meter("groupify-http")
         .u64_histogram("http.server.request.body.size")
         .with_description("Size of HTTP server request bodies")
@@ -43,7 +43,7 @@ static REQUEST_BODY_SIZE: Lazy<Histogram<u64>> = Lazy::new(|| {
         .build()
 });
 
-static RESPONSE_BODY_SIZE: Lazy<Histogram<u64>> = Lazy::new(|| {
+static RESPONSE_BODY_SIZE: LazyLock<Histogram<u64>> = LazyLock::new(|| {
     global::meter("groupify-http")
         .u64_histogram("http.server.response.body.size")
         .with_description("Size of HTTP server response bodies")
@@ -51,7 +51,7 @@ static RESPONSE_BODY_SIZE: Lazy<Histogram<u64>> = Lazy::new(|| {
         .build()
 });
 
-static ACTIVE_REQUESTS: Lazy<UpDownCounter<i64>> = Lazy::new(|| {
+static ACTIVE_REQUESTS: LazyLock<UpDownCounter<i64>> = LazyLock::new(|| {
     global::meter("groupify-http")
         .i64_up_down_counter("http.server.active_requests")
         .with_description("Number of active HTTP server requests")
