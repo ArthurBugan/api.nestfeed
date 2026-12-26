@@ -15,6 +15,7 @@ const PER_PAGE: i32 = 50;
 const REQUEST_SPACING: Duration = Duration::from_millis(2500);
 const MAX_RETRIES: u32 = 4;
 const RUN_EVERY: chrono::Duration = chrono::Duration::days(7);
+const RETRY_AFTER_FAILURE: chrono::Duration = chrono::Duration::days(1);
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 
 const SEASON_QUERY: &str = r#"
@@ -506,15 +507,26 @@ pub async fn run_import(
     Ok(report)
 }
 
+/// A good run waits a week. A partial or failed one waits a day: a season
+/// AniList keeps failing used to make the import rerun every hour, since
+/// only an "ok" run counted.
 async fn is_due(db: &PgPool) -> anyhow::Result<bool> {
-    let last: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT last_finished_at FROM job_runs WHERE name = $1 AND last_status = 'ok'",
+    let last: Option<(String, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT last_status, last_started_at, last_finished_at FROM job_runs WHERE name = $1",
     )
     .bind(JOB_NAME)
     .fetch_optional(db)
-    .await?
-    .flatten();
-    Ok(last.map(|t| Utc::now() - t >= RUN_EVERY).unwrap_or(true))
+    .await?;
+    let Some((status, started, finished)) = last else {
+        return Ok(true);
+    };
+    let (since, wait) = match status.as_str() {
+        "ok" => (finished, RUN_EVERY),
+        // "running" here is a run that died without finishing (the advisory
+        // lock already keeps two from overlapping).
+        _ => (finished.max(started), RETRY_AFTER_FAILURE),
+    };
+    Ok(since.is_none_or(|t| Utc::now() - t >= wait))
 }
 
 async fn run_if_due(db: &PgPool, client: &Client, from_year: i32) -> anyhow::Result<()> {
@@ -766,6 +778,38 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(first_finished, second_finished);
+    }
+
+    #[tokio::test]
+    async fn failed_runs_back_off_instead_of_retrying_hourly() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let set = |status: &'static str, hours_ago: i32| async move {
+            sqlx::query(
+                "INSERT INTO job_runs (name, last_started_at, last_finished_at, last_status)
+                 VALUES ($1, NOW() - make_interval(hours => $2), NOW() - make_interval(hours => $2), $3)
+                 ON CONFLICT (name) DO UPDATE SET last_started_at = EXCLUDED.last_started_at,
+                     last_finished_at = EXCLUDED.last_finished_at, last_status = EXCLUDED.last_status",
+            )
+            .bind(JOB_NAME)
+            .bind(hours_ago)
+            .bind(status)
+            .execute(p)
+            .await
+            .unwrap();
+        };
+        assert!(is_due(p).await.unwrap(), "never ran");
+        for (status, hours_ago, due) in [
+            ("ok", 2, false),
+            ("ok", 24 * 8, true),
+            ("partial", 2, false),
+            ("partial", 25, true),
+            ("error", 2, false),
+            ("error", 25, true),
+        ] {
+            set(status, hours_ago).await;
+            assert_eq!(is_due(p).await.unwrap(), due, "{status} {hours_ago}h ago");
+        }
     }
 
     #[test]
