@@ -4,6 +4,7 @@
 //! used across different API versions.
 
 pub mod cache;
+pub mod compression;
 pub mod group_copy;
 pub mod limits;
 pub mod metrics;
