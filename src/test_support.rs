@@ -102,10 +102,8 @@ pub fn test_cache() -> Option<crate::api::common::cache::RedisCache> {
     std::env::var("TEST_REDIS_URL")
         .ok()
         .filter(|u| !u.is_empty())?;
-    let pool = deadpool_redis::Config::from_url(test_redis_url())
-        .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-        .ok()?;
-    Some(crate::api::common::cache::RedisCache { pool })
+    let cache = crate::api::common::cache::RedisCache::from_url(&test_redis_url()).ok()?;
+    Some(cache)
 }
 
 /// Row builders for tests. Ids are random so tests never collide.
@@ -198,9 +196,6 @@ impl TestDb {
         use crate::api::v1::oauth::{
             build_discord_oauth_client, build_google_oauth_client, OAuthClients,
         };
-        let redis_pool = deadpool_redis::Config::from_url(test_redis_url())
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
         let google = build_google_oauth_client("test".into(), "test".into());
         crate::InnerState {
             db: self.pool.clone(),
@@ -214,7 +209,8 @@ impl TestDb {
                 google,
                 discord: build_discord_oauth_client("test".into(), "test".into()),
             },
-            redis_cache: crate::api::common::cache::RedisCache { pool: redis_pool },
+            redis_cache: crate::api::common::cache::RedisCache::from_url(&test_redis_url())
+                .expect("redis pool"),
             http_client: reqwest::Client::new(),
         }
     }

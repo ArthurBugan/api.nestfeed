@@ -44,7 +44,6 @@ use tracing_otel_extra::{
 };
 
 use crate::api::common::cache::RedisCache;
-use deadpool_redis::{Config as RedisConfig, Runtime};
 use opentelemetry::global;
 use opentelemetry::KeyValue;
 use opentelemetry_otlp::SpanExporter;
@@ -212,9 +211,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let db = init_db().await?;
     // SeaORM runs on the same pool, so the app holds one set of connections.
     let sea_db = SqlxPostgresConnector::from_sqlx_postgres_pool(db.clone());
-    let cfg = RedisConfig::from_url(std::env::var("REDIS_URL").unwrap());
-    let redis_pool = cfg.create_pool(Some(Runtime::Tokio1)).unwrap();
-    let redis_cache = RedisCache { pool: redis_pool };
+    let redis_cache = RedisCache::from_url(&std::env::var("REDIS_URL")?)?;
 
     let oauth_id = std::env::var("GOOGLE_OAUTH_CLIENT_ID")?;
     let oauth_secret = std::env::var("GOOGLE_OAUTH_CLIENT")?;
