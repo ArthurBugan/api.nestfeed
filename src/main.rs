@@ -18,7 +18,7 @@ use crate::db::init_db;
 
 use crate::api::common::metrics::http_metrics;
 use crate::api::common::tracing::{
-    make_custom_span, on_custom_failure, on_custom_request, on_custom_response,
+    make_custom_span, on_custom_failure, on_custom_request, on_custom_response, CompactFields,
 };
 use crate::system::create_system_router;
 
@@ -34,13 +34,13 @@ use tower::ServiceBuilder;
 use tower_cookies::CookieManagerLayer;
 use tower_http::cors::CorsLayer;
 
+use std::io::IsTerminal as _;
 use tower_http::trace::TraceLayer;
-use tracing::Level;
+use tracing_subscriber::EnvFilter;
 
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tracing_otel_extra::{
-    get_resource, init_env_filter, init_logger_provider, init_meter_provider,
-    init_tracing_subscriber,
+    get_resource, init_logger_provider, init_meter_provider, init_tracing_subscriber,
 };
 
 use crate::api::common::cache::RedisCache;
@@ -102,6 +102,63 @@ fn with_traces_path(endpoint: &str, http: bool) -> String {
     } else {
         format!("{}/v1/traces", endpoint.trim_end_matches('/'))
     }
+}
+
+/// Lines held in memory for the stdout log writer before new ones are dropped.
+const STDOUT_LOG_BUFFER_LINES: usize = 16_384;
+
+/// Crates that log every frame, connection or query at DEBUG/INFO. They stay
+/// at WARN unless RUST_LOG names them explicitly (e.g. `sqlx=debug`), so a
+/// blanket `RUST_LOG=debug` does not flood the logs with transport noise.
+const NOISY_CRATES: &[&str] = &[
+    "tower_http",
+    "tonic",
+    "h2",
+    "hyper",
+    "hyper_util",
+    "reqwest",
+    "tower",
+    "opentelemetry",
+    "opentelemetry_sdk",
+    "opentelemetry_otlp",
+    "sqlx",
+    "sea_orm",
+    "tokio_postgres",
+    crate::api::common::tracing::HEADERS_TARGET,
+];
+
+/// Filter directives for the subscriber: RUST_LOG if set (default `info`),
+/// plus `crate=warn` for each noisy crate RUST_LOG does not mention.
+fn env_filter_directives(rust_log: Option<&str>) -> String {
+    let base = rust_log
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("info");
+    let mentioned: Vec<&str> = base
+        .split(',')
+        .filter_map(|d| d.split(['=', '[']).next())
+        .map(str::trim)
+        .collect();
+    let mut directives = base.to_string();
+    for krate in NOISY_CRATES {
+        if !mentioned
+            .iter()
+            .any(|m| m == krate || m.starts_with(&format!("{krate}::")))
+        {
+            directives.push(',');
+            directives.push_str(krate);
+            directives.push_str("=warn");
+        }
+    }
+    directives
+}
+
+fn build_env_filter(rust_log: Option<&str>) -> EnvFilter {
+    let directives = env_filter_directives(rust_log);
+    EnvFilter::try_new(&directives).unwrap_or_else(|e| {
+        eprintln!("invalid RUST_LOG ({e}); falling back to info");
+        EnvFilter::new(env_filter_directives(None))
+    })
 }
 
 fn traces_protocol_from_env() -> String {
@@ -170,13 +227,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
     global::set_tracer_provider(tracer_provider.clone());
 
     let meter_provider = init_meter_provider(&resource, 30)?;
-    let env_filter = init_env_filter(&Level::DEBUG);
+    let env_filter = build_env_filter(std::env::var("RUST_LOG").ok().as_deref());
     let logger_provider = init_logger_provider(&resource)?;
+
+    // Stdout logging goes through a bounded, lossy background writer. With a
+    // plain `fmt::layer()` every event takes the global stdout lock inside the
+    // request path: under load all tokio workers queue on that lock, and if the
+    // log consumer (container log driver, pipe) stops reading, every request
+    // blocks. The worker thread drains the buffer; when it is full new lines
+    // are dropped instead of blocking. Keep `_stdout_guard` alive for the
+    // whole of main so buffered lines are flushed on shutdown.
+    let (stdout_writer, _stdout_guard) =
+        tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .buffered_lines_limit(STDOUT_LOG_BUFFER_LINES)
+            .lossy(true)
+            .thread_name("stdout-log-writer")
+            .finish(std::io::stdout());
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .fmt_fields(CompactFields)
+        .with_writer(stdout_writer)
+        .with_ansi(std::io::stdout().is_terminal());
 
     let _guard = init_tracing_subscriber(
         service_name,
         env_filter,
-        vec![Box::new(tracing_subscriber::fmt::layer())],
+        vec![Box::new(fmt_layer)],
         tracer_provider.clone(),
         meter_provider,
         Some(logger_provider),
@@ -340,7 +415,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::traces_endpoint_from_env;
+    use super::{env_filter_directives, traces_endpoint_from_env};
     use opentelemetry::global;
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
@@ -440,6 +515,32 @@ mod tests {
         let _g = ENV_LOCK.lock().unwrap();
         clear_otel_env();
         assert_eq!(traces_endpoint_from_env(), None);
+    }
+
+    #[test]
+    fn env_filter_defaults_to_info_with_quiet_transport_crates() {
+        let d = env_filter_directives(None);
+        assert!(d.starts_with("info,"));
+        assert!(d.contains("tower_http=warn"));
+        assert!(d.contains("sqlx=warn"));
+        assert_eq!(env_filter_directives(Some("  ")), d);
+    }
+
+    #[test]
+    fn env_filter_keeps_rust_log_and_quiets_unnamed_noisy_crates() {
+        let d = env_filter_directives(Some("debug"));
+        assert!(d.starts_with("debug,"));
+        assert!(d.contains("hyper=warn"));
+        assert!(d.contains("tonic=warn"));
+    }
+
+    #[test]
+    fn env_filter_respects_explicitly_named_crates() {
+        let d = env_filter_directives(Some("info,sqlx=debug,tower_http::trace=trace"));
+        assert!(!d.contains("sqlx=warn"));
+        assert!(!d.contains("tower_http=warn"));
+        assert!(d.contains("h2=warn"));
+        super::build_env_filter(Some(&d));
     }
 
     #[tokio::test]

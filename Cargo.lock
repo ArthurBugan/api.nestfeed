@@ -97,6 +97,7 @@ dependencies = [
  "tower-cookies",
  "tower-http 0.7.1",
  "tracing",
+ "tracing-appender",
  "tracing-otel-extra",
  "tracing-subscriber",
  "url",
