@@ -195,6 +195,29 @@ pub async fn get_password_confirmation_token_from_user(
 }
 
 #[tracing::instrument(name = "Get user id from email", skip(email, pool))]
+/// The id of the user with `email`, creating a passwordless account (for
+/// sign-in through a provider) when there is none.
+pub async fn find_or_create_user(pool: &PgPool, email: &str) -> Result<String, AppError> {
+    match get_user_id_from_email(pool, email).await {
+        Err(AppError::NotFound(_)) => {
+            let mut tx = pool.begin().await?;
+            let id = create_user(
+                &mut tx,
+                User {
+                    id: None,
+                    email: email.to_string(),
+                    encrypted_password: None,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(id)
+        }
+        other => other,
+    }
+}
+
 pub async fn get_user_id_from_email(pool: &PgPool, email: &str) -> Result<String, AppError> {
     // Changed return type
     let id = sqlx::query_as::<_, User>(r#" SELECT * FROM users WHERE email = $1"#)

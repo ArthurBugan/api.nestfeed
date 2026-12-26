@@ -1,8 +1,9 @@
 use crate::api::common::middleware::AuthUser;
+use crate::api::v1::oauth::{finish_oauth_login, verify_state, ProviderGrant};
 use axum::http::HeaderMap;
 use axum::{
     extract::{Query, State},
-    response::{IntoResponse, Redirect},
+    response::IntoResponse,
     Json,
 };
 use chrono::{Duration, Utc};
@@ -16,12 +17,10 @@ use tower_cookies::Cookies;
 
 use crate::{
     api::{
-        common::{utils::setup_auth_cookie, ApiResponse},
+        common::ApiResponse,
         v1::{
             discord_auth::SocialLoginSessionStatus,
-            login::generate_token,
             oauth::{fetch_user_profile, update_user_session, AuthRequest, OAuthProvider, Session},
-            user::{create_user, get_email_from_token, get_user_id_from_email, User},
         },
     },
     errors::AppError,
@@ -35,20 +34,6 @@ pub struct AuthQueryParams {
     pub origin: Option<String>,
 }
 
-fn is_mobile_browser(headers: &HeaderMap) -> bool {
-    if let Some(user_agent) = headers.get("user-agent") {
-        if let Ok(ua) = user_agent.to_str() {
-            let ua_lower = ua.to_lowercase();
-            return ua_lower.contains("mobile")
-                || ua_lower.contains("android")
-                || ua_lower.contains("iphone")
-                || ua_lower.contains("ipad")
-                || ua_lower.contains("ipod");
-        }
-    }
-    false
-}
-
 #[tracing::instrument(name = "Google OAuth callback", skip(inner, query, cookies), fields(code_length = query.code.len()))]
 pub async fn google_callback(
     cookies: Cookies,
@@ -56,18 +41,10 @@ pub async fn google_callback(
     State(inner): State<InnerState>,
     Query(query): Query<AuthRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    crate::api::v1::oauth::verify_state(&cookies, query.state.as_deref())?;
+    verify_state(&cookies, query.state.as_deref())?;
 
-    let InnerState {
-        db,
-        oauth_clients,
-        redis_cache,
-        http_client,
-        ..
-    } = inner;
-    let domain = std::env::var("GROUPIFY_HOST").expect("GROUPIFY_HOST must be set.");
-
-    let token = oauth_clients
+    let token = inner
+        .oauth_clients
         .google
         .exchange_code(AuthorizationCode::new(query.code))
         .request_async(oauth_http_client())
@@ -78,106 +55,29 @@ pub async fn google_callback(
             tracing::error!("Google token exchange failed: {e}");
             AppError::ExternalService(anyhow::anyhow!("Failed to exchange authorization code"))
         })?;
+    let access_token = token.access_token().secret();
+    let refresh_token = token
+        .refresh_token()
+        .ok_or_else(|| AppError::Validation(String::from("Google returned no refresh token")))?;
+    let profile =
+        fetch_user_profile(access_token, &OAuthProvider::Google, &inner.http_client).await?;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    let profile = fetch_user_profile(
-        token.access_token().secret(),
-        &OAuthProvider::Google,
-        &http_client,
+    let grant = ProviderGrant {
+        provider: OAuthProvider::Google,
+        profile_email: profile.email,
+        access_token,
+        refresh_token: refresh_token.secret(),
+        expires_at: calculate_token_expiry(token.expires_in()).await,
+    };
+    finish_oauth_login(
+        &inner,
+        &cookies,
+        &headers,
+        query.state.as_deref(),
+        grant,
+        "/dashboard/groups",
     )
-    .await?;
-
-    let original_email = profile.email.clone();
-
-    let email = if auth_token.is_empty() {
-        tracing::info!(
-            "No auth-token found, using Google profile email: {}",
-            original_email
-        );
-        original_email.clone()
-    } else {
-        tracing::info!("Auth-token found, using token to get email");
-        get_email_from_token(auth_token).await?
-    };
-
-    let max_age = calculate_token_expiry(token.expires_in()).await;
-
-    let refresh_token = token.refresh_token().ok_or_else(|| {
-        tracing::error!("No refresh token received from OAuth provider");
-        AppError::Validation(String::from("Token not found"))
-    })?;
-
-    let user_id = match get_user_id_from_email(&db, &email).await {
-        Ok(id) => id,
-        Err(AppError::NotFound(_)) => {
-            tracing::info!(
-                "User not found for email {}. Creating user from Google callback.",
-                email
-            );
-            let new_user = User {
-                id: None,
-                email: email.clone(),
-                encrypted_password: None,
-                ..Default::default()
-            };
-            let mut transaction = db.begin().await?;
-            let id = create_user(&mut transaction, new_user).await?;
-            transaction.commit().await?;
-            id
-        }
-        Err(e) => return Err(e),
-    };
-
-    let access_token = generate_token(&email, &user_id)?;
-
-    // Use the utility function instead of duplicated code
-    setup_auth_cookie(&access_token, &domain, &cookies);
-
-    update_user_session(
-        &db,
-        &email,
-        token.access_token().secret(),
-        max_age,
-        refresh_token.secret(),
-        &OAuthProvider::Google,
-        &original_email,
-    )
-    .await?;
-
-    let user_id = get_user_id_from_email(&db, &email).await?;
-    redis_cache.invalidate_user(&user_id).await;
-
-    // Check if we're in development mode
-    let is_development = std::env::var("ENVIRONMENT")
-        .unwrap_or_else(|_| "production".to_string())
-        .to_lowercase()
-        == "development";
-
-    let protocol = if is_development { "http" } else { "https" };
-
-    let redirect_url = if is_mobile_browser(&headers) {
-        format!("{}://{}/oauth?token={}", protocol, domain, access_token)
-    } else {
-        let mut url = format!(
-            "{}://{}/dashboard/groups?auth=success&provider=google",
-            protocol, domain
-        );
-
-        if let Some(state) = query.state {
-            let parts: Vec<&str> = state.splitn(2, '-').collect();
-            if parts.len() == 2 {
-                let origin_value = parts[1];
-                url = format!("{url}&origin={origin_value}");
-            }
-        }
-        url
-    };
-
-    Ok(Redirect::to(redirect_url.as_str()))
+    .await
 }
 
 #[tracing::instrument(name = "Calculate token expiry", fields(expires_in_seconds = expires_in.as_ref().map(|d| d.as_secs())))]

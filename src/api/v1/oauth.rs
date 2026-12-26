@@ -265,8 +265,14 @@ pub fn generate_auth_url(
     origin: Option<String>,
 ) -> String {
     let csrf_token = oauth2::CsrfToken::new_random();
+    // '.' never occurs in the base64url CSRF token, so the callback can split
+    // on the first one. ('-' does occur, which garbled the origin before.)
     let state_with_origin = if let Some(origin_value) = origin {
-        format!("{}-{}", csrf_token.secret(), origin_value)
+        format!(
+            "{}{STATE_ORIGIN_SEPARATOR}{}",
+            csrf_token.secret(),
+            origin_value
+        )
     } else {
         csrf_token.secret().to_string()
     };
@@ -304,6 +310,93 @@ pub fn generate_auth_url(
 }
 
 const STATE_COOKIE: &str = "oauth_state";
+const STATE_ORIGIN_SEPARATOR: char = '.';
+
+/// The client origin ("app", "extension", ...) carried in the OAuth state.
+fn origin_from_state(state: &str) -> Option<&str> {
+    state
+        .split_once(STATE_ORIGIN_SEPARATOR)
+        .map(|(_, origin)| origin)
+        .filter(|o| !o.is_empty())
+}
+
+fn is_mobile_browser(headers: &axum::http::HeaderMap) -> bool {
+    let ua = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_lowercase();
+    ["mobile", "android", "iphone", "ipad", "ipod"]
+        .iter()
+        .any(|m| ua.contains(m))
+}
+
+/// What a provider callback obtained, for [`finish_oauth_login`].
+pub struct ProviderGrant<'a> {
+    pub provider: OAuthProvider,
+    pub profile_email: String,
+    pub access_token: &'a str,
+    pub refresh_token: &'a str,
+    pub expires_at: chrono::NaiveDateTime,
+}
+
+/// The shared end of every OAuth callback. Picks the account: the signed-in
+/// user's when the browser already has a session (linking a provider), else
+/// the one for the provider's email, created on first login. Then stores the
+/// provider session, signs the user in and redirects back to the app.
+pub async fn finish_oauth_login(
+    inner: &crate::InnerState,
+    cookies: &tower_cookies::Cookies,
+    headers: &axum::http::HeaderMap,
+    state: Option<&str>,
+    grant: ProviderGrant<'_>,
+    dashboard_path: &str,
+) -> Result<axum::response::Redirect, AppError> {
+    use crate::api::v1::user::get_email_from_token;
+
+    let domain = std::env::var("GROUPIFY_HOST")
+        .map_err(|_| AppError::Unexpected(anyhow::anyhow!("GROUPIFY_HOST is not set")))?;
+
+    let email = match cookies.get("auth-token").map(|c| c.value().to_string()) {
+        Some(token) if !token.is_empty() => get_email_from_token(token).await?,
+        _ => grant.profile_email.clone(),
+    };
+
+    let user_id = crate::api::v1::user::find_or_create_user(&inner.db, &email).await?;
+
+    update_user_session(
+        &inner.db,
+        &email,
+        grant.access_token,
+        grant.expires_at,
+        grant.refresh_token,
+        &grant.provider,
+        &grant.profile_email,
+    )
+    .await?;
+
+    let jwt = crate::api::v1::login::generate_token(&email, &user_id)?;
+    crate::api::common::utils::setup_auth_cookie(&jwt, &domain, cookies);
+    inner.redis_cache.invalidate_user(&user_id).await;
+
+    let development =
+        std::env::var("ENVIRONMENT").is_ok_and(|e| e.eq_ignore_ascii_case("development"));
+    let protocol = if development { "http" } else { "https" };
+    let url = if is_mobile_browser(headers) {
+        format!("{protocol}://{domain}/oauth?token={jwt}")
+    } else {
+        let mut url = format!(
+            "{protocol}://{domain}{dashboard_path}?auth=success&provider={}",
+            grant.provider.as_str()
+        );
+        if let Some(origin) = state.and_then(origin_from_state) {
+            url.push_str("&origin=");
+            url.extend(url::form_urlencoded::byte_serialize(origin.as_bytes()));
+        }
+        url
+    };
+    Ok(axum::response::Redirect::to(&url))
+}
 
 /// Starts an OAuth login: redirects to the provider and keeps the CSRF `state`
 /// in a short-lived cookie so the callback can prove the same browser started
@@ -506,7 +599,7 @@ mod tests {
         assert_eq!(q["access_type"], "offline");
         assert_eq!(q["prompt"], "consent");
         assert!(q["scope"].contains("youtube.readonly"));
-        assert!(q["state"].ends_with("-web"));
+        assert_eq!(origin_from_state(&q["state"]), Some("web"));
         assert!(q.contains_key("redirect_uri"));
         assert!(
             !url.contains("gsecret"),
@@ -581,5 +674,47 @@ mod state_tests {
         cookies.add(Cookie::new(STATE_COOKIE, "abc"));
         assert!(verify_state(&cookies, Some("abc")).is_ok());
         assert!(verify_state(&cookies, Some("abc")).is_err(), "single use");
+    }
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+
+    #[test]
+    fn origin_survives_csrf_tokens_with_dashes() {
+        assert_eq!(origin_from_state("ab-cd_ef.extension"), Some("extension"));
+        assert_eq!(origin_from_state("ab-cd_ef"), None, "no origin requested");
+        assert_eq!(origin_from_state("ab-cd."), None);
+
+        let client = build_discord_oauth_client("id".into(), "s".into());
+        for _ in 0..200 {
+            let url = generate_auth_url(&client, &OAuthProvider::Discord, Some("app".into()));
+            let state = url::Url::parse(&url)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            assert_eq!(origin_from_state(&state), Some("app"), "{state}");
+        }
+    }
+
+    #[test]
+    fn mobile_user_agents() {
+        let ua = |s: &str| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(axum::http::header::USER_AGENT, s.parse().unwrap());
+            h
+        };
+        assert!(is_mobile_browser(&ua(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)"
+        )));
+        assert!(is_mobile_browser(&ua("Mozilla/5.0 (Linux; Android 14)")));
+        assert!(!is_mobile_browser(&ua(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"
+        )));
+        assert!(!is_mobile_browser(&axum::http::HeaderMap::new()));
     }
 }

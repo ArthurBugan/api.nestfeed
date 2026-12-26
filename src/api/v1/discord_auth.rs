@@ -1,9 +1,10 @@
 use crate::api::common::middleware::AuthUser;
 use crate::api::v1::oauth::oauth_http_client;
+use crate::api::v1::oauth::{finish_oauth_login, verify_state, ProviderGrant};
 use axum::http::HeaderMap;
 use axum::{
     extract::{Query, State},
-    response::{IntoResponse, Redirect},
+    response::IntoResponse,
     Json,
 };
 use oauth2::{AuthorizationCode, TokenResponse};
@@ -12,12 +13,8 @@ use tower_cookies::Cookies;
 
 use crate::{
     api::{
-        common::{utils::setup_auth_cookie, ApiResponse},
-        v1::{
-            login::generate_token,
-            oauth::{fetch_user_profile, update_user_session, AuthRequest, OAuthProvider, Session},
-            user::{create_user, get_email_from_token, get_user_id_from_email, User},
-        },
+        common::ApiResponse,
+        v1::oauth::{fetch_user_profile, AuthRequest, OAuthProvider, Session},
     },
     errors::AppError,
     InnerState,
@@ -37,20 +34,6 @@ pub struct AuthQueryParams {
     pub origin: Option<String>,
 }
 
-fn is_mobile_browser(headers: &HeaderMap) -> bool {
-    if let Some(user_agent) = headers.get("user-agent") {
-        if let Ok(ua) = user_agent.to_str() {
-            let ua_lower = ua.to_lowercase();
-            return ua_lower.contains("mobile")
-                || ua_lower.contains("android")
-                || ua_lower.contains("iphone")
-                || ua_lower.contains("ipad")
-                || ua_lower.contains("ipod");
-        }
-    }
-    false
-}
-
 #[tracing::instrument(name = "Discord OAuth callback", skip(cookies, inner, query), fields(code_length = query.code.len()))]
 pub async fn discord_callback(
     cookies: Cookies,
@@ -58,130 +41,40 @@ pub async fn discord_callback(
     State(inner): State<InnerState>,
     Query(query): Query<AuthRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    crate::api::v1::oauth::verify_state(&cookies, query.state.as_deref())?;
+    verify_state(&cookies, query.state.as_deref())?;
 
-    let InnerState {
-        db,
-        oauth_clients,
-        redis_cache,
-        ..
-    } = inner;
-
-    let token = oauth_clients
+    let token = inner
+        .oauth_clients
         .discord
         .exchange_code(AuthorizationCode::new(query.code))
         .request_async(oauth_http_client())
         .await
         .map_err(|e| {
-            tracing::error!("Failed to exchange Discord authorization code: {:?}", e);
-            AppError::ExternalService(anyhow::anyhow!(
-                "Failed to exchange authorization code: {}",
-                e
-            ))
+            // Display, not Debug: a parse failure's Debug includes the raw
+            // token response body.
+            tracing::error!("Discord token exchange failed: {e}");
+            AppError::ExternalService(anyhow::anyhow!("Failed to exchange authorization code"))
         })?;
-
-    let access_token = &token.access_token().secret();
-    let refresh_token = token.refresh_token().map(|t| t.secret()).map_or("", |v| v);
-
-    let user_profile =
+    let access_token = token.access_token().secret();
+    let profile =
         fetch_user_profile(access_token, &OAuthProvider::Discord, &inner.http_client).await?;
 
-    let expires_at = crate::api::v1::auth::calculate_token_expiry(token.expires_in()).await;
-
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    let original_email = user_profile.email.clone();
-
-    let email = if auth_token.is_empty() {
-        tracing::info!(
-            "No auth-token found, using Discord profile email: {}",
-            original_email
-        );
-        original_email.clone()
-    } else {
-        get_email_from_token(auth_token).await?
-    };
-
-    let _user_id = match get_user_id_from_email(&db, &email).await {
-        Ok(id) => id,
-        Err(AppError::NotFound(_)) => {
-            tracing::info!(
-                "User not found for email {}. Creating user from Discord callback.",
-                email
-            );
-            let new_user = User {
-                id: None,
-                email: email.clone(),
-                encrypted_password: None,
-                ..Default::default()
-            };
-            let mut transaction = db.begin().await?;
-            let id = create_user(&mut transaction, new_user).await?;
-            transaction.commit().await?;
-            id
-        }
-        Err(e) => return Err(e),
-    };
-
-    update_user_session(
-        &db,
-        &email,
+    let grant = ProviderGrant {
+        provider: OAuthProvider::Discord,
+        profile_email: profile.email,
         access_token,
-        expires_at,
-        refresh_token,
-        &OAuthProvider::Discord,
-        &original_email,
-    )
-    .await?;
-
-    // Redirect to your frontend with success
-    let frontend_url =
-        std::env::var("GROUPIFY_HOST").unwrap_or_else(|_| "https://nestfeed.app".to_string());
-
-    let user_id = get_user_id_from_email(&db, &email).await?;
-
-    let token = generate_token(&email, &user_id)?;
-
-    let domain = std::env::var("GROUPIFY_HOST").map_err(|e| {
-        tracing::error!("GROUPIFY_HOST environment variable not set: {:?}", e);
-        AppError::Unexpected(anyhow::anyhow!(e).context("GROUPIFY_HOST env var not set"))
-    })?;
-
-    // Use the utility function instead of duplicated code
-    setup_auth_cookie(&token, &domain, &cookies);
-
-    redis_cache.invalidate_user(&user_id).await;
-
-    // Check if we're in development mode
-    let is_development = std::env::var("ENVIRONMENT")
-        .unwrap_or_else(|_| "production".to_string())
-        .to_lowercase()
-        == "development";
-
-    let protocol = if is_development { "http" } else { "https" };
-
-    let redirect_url = if is_mobile_browser(&headers) {
-        format!("{}://{}/oauth?token={}", protocol, domain, token)
-    } else {
-        let mut url = format!(
-            "{}://{}/dashboard?auth=success&provider=discord",
-            protocol, frontend_url
-        );
-
-        if let Some(state) = query.state {
-            let parts: Vec<&str> = state.splitn(2, '-').collect();
-            if parts.len() == 2 {
-                let origin_value = parts[1];
-                url = format!("{url}&origin={origin_value}");
-            }
-        }
-        url
+        refresh_token: token.refresh_token().map_or("", |t| t.secret()),
+        expires_at: crate::api::v1::auth::calculate_token_expiry(token.expires_in()).await,
     };
-
-    Ok(Redirect::to(&redirect_url))
+    finish_oauth_login(
+        &inner,
+        &cookies,
+        &headers,
+        query.state.as_deref(),
+        grant,
+        "/dashboard",
+    )
+    .await
 }
 
 #[tracing::instrument(name = "Discord login initiation", skip_all)]
