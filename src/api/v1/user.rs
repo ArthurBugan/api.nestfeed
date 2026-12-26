@@ -1,6 +1,5 @@
 use crate::api::common::middleware::AuthUser;
 use crate::authentication::compute_password_hash;
-use crate::authentication::password::Credentials;
 use crate::errors::AppError; // Added
 use crate::InnerState;
 use axum::extract::State;
@@ -236,68 +235,42 @@ pub async fn get_email_from_token(token: String) -> Result<String, AppError> {
     Ok(crate::api::common::middleware::verify_token(&token)?.sub)
 }
 
+/// The caller's preferred language: the first tag of `Accept-Language`,
+/// "en" when there is none.
 pub async fn get_language(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, String)> {
-    let header_value = match headers.get(HeaderName::from_static("accept-language")) {
-        Some(value) => value.to_str().unwrap_or("").to_string(),
-        None => String::new(),
-    };
-
-    let header_parts: Vec<&str> = header_value.split([',', ';']).collect();
-    Ok(Json(json!({ "language": header_parts[1] })))
+    let language = headers
+        .get(HeaderName::from_static("accept-language"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split([',', ';']).next())
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty() && *tag != "*")
+        .unwrap_or("en");
+    Ok(Json(json!({ "language": language })))
 }
 
 pub async fn delete_account(
     AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
 ) -> Result<Json<Value>, AppError> {
-    // Changed return type
-    let InnerState {
-        db, redis_cache, ..
-    } = inner;
-
-    redis_cache.invalidate_user(&user_id).await;
-
-    sqlx::query!("DELETE FROM channels WHERE user_id = $1", &user_id)
-        .execute(&db)
-        .await?;
-
-    sqlx::query!(
-        r#"
-        DELETE FROM share_links
-        WHERE group_id IN (
-            SELECT id FROM groups WHERE user_id = $1
-        )
-        "#,
-        user_id
-    )
-    .execute(&db)
-    .await?;
-
-    sqlx::query!("DELETE FROM groups WHERE user_id = $1", &user_id)
-        .execute(&db)
-        .await?;
-
-    sqlx::query!("DELETE FROM youtube_channels WHERE user_id = $1", &user_id)
-        .execute(&db)
-        .await?;
-
-    sqlx::query!(
+    // One transaction: a failure part-way used to leave the account half
+    // deleted.
+    let mut tx = inner.db.begin().await?;
+    for sql in [
+        // Channels other people (editors) added to the user's groups too, or
+        // deleting the groups violates the foreign key.
+        "DELETE FROM channels WHERE user_id = $1 OR group_id IN (SELECT id FROM groups WHERE user_id = $1)",
+        "DELETE FROM share_links WHERE group_id IN (SELECT id FROM groups WHERE user_id = $1)",
+        "DELETE FROM groups WHERE user_id = $1",
+        "DELETE FROM youtube_channels WHERE user_id = $1",
         "DELETE FROM subscription_plans_users WHERE user_id = $1",
-        &user_id
-    )
-    .execute(&db)
-    .await?;
+        "DELETE FROM sessions WHERE user_id = $1",
+        "DELETE FROM users WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(&user_id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
 
-    sqlx::query!("DELETE FROM sessions WHERE user_id = $1", &user_id)
-        .execute(&db)
-        .await?;
-
-    sqlx::query!("DELETE FROM users WHERE id = $1", &user_id)
-        .execute(&db)
-        .await?;
-
-    redis_cache.invalidate_user(&user_id).await;
-
+    inner.redis_cache.invalidate_user(&user_id).await;
     Ok(Json(json!({ "success": "true" })))
 }
 
@@ -307,15 +280,18 @@ pub async fn update_password(
     State(inner): State<InnerState>,
     Json(payload): Json<UpdatePasswordRequest>,
 ) -> Result<Json<Value>, AppError> {
-    let InnerState { db, .. } = inner;
+    if payload.password.is_empty() {
+        return Err(AppError::Validation(
+            "Password must not be empty".to_string(),
+        ));
+    }
+    if payload.password != payload.password_confirmation {
+        return Err(AppError::Validation(
+            "Password and confirmation do not match".to_string(),
+        ));
+    }
 
-    let _creds = Credentials {
-        email: user_id.clone(),
-        password: payload.password.clone(),
-    };
-
-    let password_hash = compute_password_hash(payload.password_confirmation).await?;
-
+    let password_hash = compute_password_hash(payload.password).await?;
     sqlx::query!(
         r#"UPDATE users
            SET encrypted_password = $1,
@@ -324,8 +300,123 @@ pub async fn update_password(
         password_hash,
         user_id
     )
-    .execute(&db)
+    .execute(&inner.db)
     .await?;
 
     Ok(Json(json!({ "success": "true" })))
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use crate::test_support::{auth_user, fixtures};
+
+    async fn stored_hash(pool: &PgPool, user_id: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT encrypted_password FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn update_password_requires_matching_confirmation() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let user = fixtures::user(p, None).await;
+        let email = fixtures::email_of(p, &user).await;
+        let before = stored_hash(p, &user).await;
+
+        let mismatch = update_password(
+            auth_user(&email, &user),
+            State(db.inner_state()),
+            Json(UpdatePasswordRequest {
+                password: "new-secret-1".into(),
+                password_confirmation: "typo".into(),
+            }),
+        )
+        .await;
+        assert!(matches!(mismatch, Err(AppError::Validation(_))));
+        assert_eq!(
+            stored_hash(p, &user).await,
+            before,
+            "nothing stored on mismatch"
+        );
+
+        let _ = update_password(
+            auth_user(&email, &user),
+            State(db.inner_state()),
+            Json(UpdatePasswordRequest {
+                password: "new-secret-1".into(),
+                password_confirmation: "new-secret-1".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let hash = stored_hash(p, &user).await.unwrap();
+        let parsed = argon2::PasswordHash::new(&hash).unwrap();
+        use argon2::PasswordVerifier;
+        assert!(argon2::Argon2::default()
+            .verify_password(b"new-secret-1", &parsed)
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn delete_account_removes_everything_the_user_owns() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let user = fixtures::user(p, None).await;
+        fixtures::subscribe(p, &user, "free", None).await;
+        let group = fixtures::group(p, &user).await;
+        fixtures::channel(p, &user, &group).await;
+        let other = fixtures::user(p, None).await;
+        fixtures::member(p, &group, &other, "editor").await;
+        // An editor's channel in the user's group (v3 adds it under the editor).
+        fixtures::channel(p, &other, &group).await;
+        // The user is also a member of someone else's group.
+        let others_group = fixtures::group(p, &other).await;
+        fixtures::member(p, &others_group, &user, "editor").await;
+        let email = fixtures::email_of(p, &user).await;
+
+        let _ = delete_account(auth_user(&email, &user), State(db.inner_state()))
+            .await
+            .expect("delete succeeds");
+
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM users WHERE id = $1) + (SELECT COUNT(*) FROM groups WHERE user_id = $1)
+                  + (SELECT COUNT(*) FROM channels WHERE user_id = $1) + (SELECT COUNT(*) FROM group_members WHERE user_id = $1)",
+        )
+        .bind(&user)
+        .fetch_one(p)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+        let others: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups WHERE user_id = $1")
+            .bind(&other)
+            .fetch_one(p)
+            .await
+            .unwrap();
+        assert_eq!(others, 1, "other users' groups stay");
+    }
+
+    #[tokio::test]
+    async fn language_never_panics() {
+        let lang = |v: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(v) = v {
+                h.insert("accept-language", v.parse().unwrap());
+            }
+            h
+        };
+        for (header, want) in [
+            (None, "en"),
+            (Some("en"), "en"),
+            (Some("pt-BR,pt;q=0.9,en;q=0.8"), "pt-BR"),
+            (Some("  fr-CA ; q=1"), "fr-CA"),
+            (Some(""), "en"),
+        ] {
+            let Json(v) = get_language(lang(header)).await.unwrap();
+            assert_eq!(v["language"], want, "{header:?}");
+        }
+    }
 }

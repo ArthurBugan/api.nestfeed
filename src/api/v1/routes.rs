@@ -30,7 +30,11 @@ pub fn create_v1_routes(state: InnerState) -> Router<InnerState> {
         // New Discord OAuth routes
         .route("/auth/check-discord-session", get(check_discord_session))
         .route("/auth/disconnect-discord", delete(disconnect_discord))
-        .route("/auth/update_password", patch(update_password))
+        // The mobile app sends POST, the web app PATCH.
+        .route(
+            "/auth/update_password",
+            patch(update_password).post(update_password),
+        )
         .route("/me", get(me))
         .layer(middleware::from_fn(auth_middleware))
         .with_state(state)
