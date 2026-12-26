@@ -255,10 +255,7 @@ pub async fn delete_account(
 
     let user_id = get_user_id_from_token(auth_token?).await?;
 
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&channels_pattern).await {
-        tracing::warn!("delete_account: redis DEL channels error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
     sqlx::query!("DELETE FROM channels WHERE user_id = $1", &user_id)
         .execute(&db)
@@ -307,20 +304,7 @@ pub async fn delete_account(
         .await
         .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete user")))?;
 
-    let groups_pattern = format!("user:{}:groups:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&groups_pattern).await {
-        tracing::warn!("delete_account: redis DEL groups error: {:?}", e);
-    }
-
-    let animes_pattern = format!("user:{}:animes:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&animes_pattern).await {
-        tracing::warn!("delete_account: redis DEL animes error: {:?}", e);
-    }
-
-    let groupshelf_pattern = format!("user:{}:groupshelf:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&groupshelf_pattern).await {
-        tracing::warn!("delete_account: redis DEL groupshelf error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(json!({ "success": "true" })))
 }

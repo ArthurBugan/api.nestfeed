@@ -139,10 +139,7 @@ pub async fn google_callback(
     .await?;
 
     let user_id = get_user_id_from_email(&db, &email).await?;
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&channels_pattern).await {
-        tracing::warn!("google_callback: redis DEL channels error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
         // Check if we're in development mode
     let is_development = std::env::var("ENVIRONMENT")

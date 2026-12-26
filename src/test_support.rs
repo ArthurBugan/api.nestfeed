@@ -12,7 +12,7 @@
 //! sets `TEST_DATABASE_URL`. Tests that need a database skip (with a notice)
 //! when the variable is absent, so plain `cargo test` still runs the rest.
 
-use sea_orm::{Database, DatabaseConnection};
+use sea_orm::DatabaseConnection;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
 use url::Url;
@@ -69,12 +69,35 @@ impl TestDb {
             .expect("connect to test database");
         sqlx::migrate!().run(&pool).await.expect("run migrations");
 
-        let sea = Database::connect(db_url.as_str())
-            .await
-            .expect("sea-orm connect to test database");
+        let sea = sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool.clone());
 
         Some(Self { pool, sea })
     }
+}
+
+/// The throwaway Redis from scripts/test.sh, or an address where nothing
+/// listens. Never a remote host.
+pub fn test_redis_url() -> String {
+    match std::env::var("TEST_REDIS_URL").ok().filter(|u| !u.is_empty()) {
+        Some(url) => {
+            let parsed = Url::parse(&url).expect("TEST_REDIS_URL must be a URL");
+            assert!(
+                matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+                "TEST_REDIS_URL must point at a local Redis, got {url}"
+            );
+            url
+        }
+        None => "redis://127.0.0.1:1/0".to_string(),
+    }
+}
+
+/// A cache on the throwaway Redis, or None (test skips) when there is none.
+pub fn test_cache() -> Option<crate::api::common::cache::RedisCache> {
+    std::env::var("TEST_REDIS_URL").ok().filter(|u| !u.is_empty())?;
+    let pool = deadpool_redis::Config::from_url(test_redis_url())
+        .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+        .ok()?;
+    Some(crate::api::common::cache::RedisCache { pool })
 }
 
 /// Row builders for tests. Ids are random so tests never collide.
@@ -163,7 +186,7 @@ impl TestDb {
     /// dummy local values: the pool only connects when used.
     pub fn inner_state(&self) -> crate::InnerState {
         use crate::api::v1::oauth::{build_discord_oauth_client, build_google_oauth_client, OAuthClients};
-        let redis_pool = deadpool_redis::Config::from_url("redis://127.0.0.1:1/0")
+        let redis_pool = deadpool_redis::Config::from_url(test_redis_url())
             .create_pool(Some(deadpool_redis::Runtime::Tokio1))
             .expect("redis pool");
         let google = build_google_oauth_client("test".into(), "test".into());

@@ -93,13 +93,9 @@ pub async fn list_share_links(
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let cache_key = format!(
-        "user:{}:share_links:{}:{}:{}",
-        user_id,
-        page,
+    let cache_key = redis_cache.user_key(&user_id, &format!("share_links:{}:{}:{}", page,
         limit,
-        params.search.clone().unwrap_or_default()
-    );
+        params.search.clone().unwrap_or_default())).await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedResponse<ShareLinkResponse>>(&cache_key)
@@ -259,15 +255,7 @@ pub async fn create_share_link(
         .map_err(AppError::SeaORM)?
         .ok_or_else(|| AppError::NotFound("Failed to retrieve created share link".to_string()))?;
 
-    redis_cache
-        .del_pattern(&format!("user:{}:share_links:*", user_id))
-        .await
-        .ok();
-
-    redis_cache
-        .del_pattern(&format!("user:{}:group:*", user_id))
-        .await
-        .ok();
+    redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(ApiResponse::success(share_link_with_group)))
 }
@@ -354,15 +342,7 @@ pub async fn update_share_link(
         .map_err(AppError::SeaORM)?
         .ok_or_else(|| AppError::NotFound("Failed to retrieve updated share link".to_string()))?;
 
-    redis_cache
-        .del_pattern(&format!("user:{}:share_links:*", user_id))
-        .await
-        .ok();
-
-    redis_cache
-        .del_pattern(&format!("user:{}:group:*", user_id))
-        .await
-        .ok();
+    redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(ApiResponse::success(updated_share_link)))
 }
@@ -422,15 +402,7 @@ pub async fn delete_share_link(
         )));
     }
 
-    redis_cache
-        .del_pattern(&format!("user:{}:share_links:*", user_id))
-        .await
-        .ok();
-
-    redis_cache
-        .del_pattern(&format!("user:{}:group:*", user_id))
-        .await
-        .ok();
+    redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(ApiResponse::success(format!(
         "Share link {} deleted successfully",

@@ -121,7 +121,7 @@ pub async fn bulk_update_display_order(
     
     tx.commit().await?;
     
-    let _ = redis_cache.del_pattern(&format!("user:{}:group:*", user_id)).await;
+    redis_cache.invalidate_user(&user_id).await;
     
     Ok(Json(UpdateDisplayOrderResponse {
         success: true,
@@ -318,14 +318,7 @@ pub async fn update_display_order(
     .await
     {
         Ok(Ok(_)) => {
-            let groups_pattern = format!("user:{}:groups:*", user_id);
-            if let Err(e) = inner.redis_cache.del_pattern(&groups_pattern).await {
-                tracing::warn!("update_display_order: redis DEL groups error: {:?}", e);
-            }
-            let group_pattern = format!("user:{}:group:*", user_id);
-            if let Err(e) = inner.redis_cache.del_pattern(&group_pattern).await {
-                tracing::warn!("update_display_order: redis DEL group error: {:?}", e);
-            }
+            inner.redis_cache.invalidate_user(&user_id).await;
             Ok(Json(UpdateDisplayOrderResponse {
                 success: true,
                 message: format!(
@@ -539,26 +532,7 @@ pub async fn create_group(
         }
     };
 
-    let groups_pattern = format!("user:{}:groups:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&groups_pattern).await {
-        tracing::warn!("create_group: redis DEL groups error: {:?}", e);
-    }
-    let group_pattern = format!("user:{}:group:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&group_pattern).await {
-        tracing::warn!("create_group: redis DEL group error: {:?}", e);
-    }
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&channels_pattern).await {
-        tracing::warn!("create_group: redis DEL channels error: {:?}", e);
-    }
-    let animes_pattern = format!("user:{}:animes:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&animes_pattern).await {
-        tracing::warn!("create_group: redis DEL animes error: {:?}", e);
-    }
-    let groupshelf_pattern = format!("user:{}:groupshelf:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&groupshelf_pattern).await {
-        tracing::warn!("create_group: redis DEL groupshelf error: {:?}", e);
-    }
+    inner.redis_cache.invalidate_user(&user_id).await;
     Ok(Json(CreateGroupResponse {
         success: true,
         message: "Group created successfully".to_string(),
@@ -793,29 +767,8 @@ pub async fn delete_group(
     {
         Ok(Ok(result)) => {
             if result.rows_affected() > 0 {
-
-                let groups_pattern = format!("user:{}:groups:*", user_id);
-                if let Err(e) = inner.redis_cache.del_pattern(&groups_pattern).await {
-                    tracing::warn!("delete_group: redis DEL groups error: {:?}", e);
-                }
-                let group_pattern = format!("user:{}:group:*", user_id);
-                if let Err(e) = inner.redis_cache.del_pattern(&group_pattern).await {
-                    tracing::warn!("delete_group: redis DEL group error: {:?}", e);
-                }
-                let channels_pattern = format!("user:{}:channels:*", user_id);
-                if let Err(e) = inner.redis_cache.del_pattern(&channels_pattern).await {
-                    tracing::warn!("delete_group: redis DEL channels error: {:?}", e);
-                }
-                let animes_pattern = format!("user:{}:animes:*", user_id);
-                if let Err(e) = inner.redis_cache.del_pattern(&animes_pattern).await {
-                    tracing::warn!("delete_group: redis DEL animes error: {:?}", e);
-                }
-                let groupshelf_pattern = format!("user:{}:groupshelf:*", user_id);
-                if let Err(e) = inner.redis_cache.del_pattern(&groupshelf_pattern).await {
-                    tracing::warn!("delete_group: redis DEL groupshelf error: {:?}", e);
-                }
-
                 tx.commit().await?;
+                inner.redis_cache.invalidate_user(&user_id).await;
                 Ok(Json(UpdateDisplayOrderResponse {
                     success: true,
                     message: format!(
@@ -931,10 +884,7 @@ pub async fn get_group_by_id(
     group.channels = channels;
     group.channel_count = Some(group.channels.len() as i64);
 
-    let groupshelf_pattern = format!("user:{}:groupshelf:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&groupshelf_pattern).await {
-        tracing::warn!("get_group_by_id: redis DEL groupshelf error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(GetGroupResponse { success: true, message: "Group fetched successfully".to_string(), data: group }))
 }
@@ -1114,26 +1064,7 @@ pub async fn update_group(
         }
     };
 
-    let groups_pattern = format!("user:{}:groups:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&groups_pattern).await {
-        tracing::warn!("update_group: redis DEL groups error: {:?}", e);
-    }
-    let group_pattern = format!("user:{}:group:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&group_pattern).await {
-        tracing::warn!("update_group: redis DEL group error: {:?}", e);
-    }
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&channels_pattern).await {
-        tracing::warn!("update_group: redis DEL channels error: {:?}", e);
-    }
-    let animes_pattern = format!("user:{}:animes:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&animes_pattern).await {
-        tracing::warn!("update_group: redis DEL animes error: {:?}", e);
-    }
-    let groupshelf_pattern = format!("user:{}:groupshelf:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&groupshelf_pattern).await {
-        tracing::warn!("update_group: redis DEL groupshelf error: {:?}", e);
-    }
+    inner.redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(CreateGroupResponse {
         success: true,

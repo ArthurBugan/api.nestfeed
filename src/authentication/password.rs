@@ -60,7 +60,11 @@ pub async fn validate_credentials(
         }
     }
 
-    verify_password_hash(&expected_password_hash, &credentials.password)?;
+    // Argon2 takes tens of milliseconds of CPU: keep it off the async workers.
+    let candidate = credentials.password.clone();
+    tokio::task::spawn_blocking(move || verify_password_hash(&expected_password_hash, &candidate))
+        .await
+        .map_err(|e| AppError::Unexpected(e.into()))??;
     tracing::info!("Password verification successful");
 
     match user_id {
@@ -234,26 +238,18 @@ pub async fn change_password(
 
 #[tracing::instrument(name = "Compute password hash", skip(password), fields(password_length = password.len()))]
 pub async fn compute_password_hash(password: String) -> Result<String, AppError> {
-
-    let salt = SaltString::generate(OsRng);
-
-    let params = Params::new(15000, 2, 1, None).map_err(|e| {
-        tracing::error!("Failed to create Argon2 parameters: {:?}", e);
-        AppError::Unexpected(anyhow::Error::new(e).context("Failed to create Argon2 params"))
-    })?;
-
-    let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-
-    let password_hash = hasher
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| {
-            tracing::error!("Failed to hash password: {:?}", e);
-            AppError::Unexpected(anyhow::Error::new(e).context("Failed to hash password"))
-        })?
-        .to_string();
-
-    tracing::info!("Password hash computation completed");
-    Ok(password_hash)
+    // Argon2 takes tens of milliseconds of CPU: keep it off the async workers.
+    tokio::task::spawn_blocking(move || {
+        let params = Params::new(15000, 2, 1, None)
+            .map_err(|e| AppError::Unexpected(anyhow::anyhow!("Failed to create Argon2 params: {e}")))?;
+        let salt = SaltString::generate(OsRng);
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password(password.as_bytes(), &salt)
+            .map(|hash| hash.to_string())
+            .map_err(|e| AppError::Unexpected(anyhow::anyhow!("Failed to hash password: {e}")))
+    })
+    .await
+    .map_err(|e| AppError::Unexpected(e.into()))?
 }
 
 #[tracing::instrument(

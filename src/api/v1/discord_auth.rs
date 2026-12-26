@@ -149,10 +149,7 @@ pub async fn discord_callback(
     // Use the utility function instead of duplicated code
     setup_auth_cookie(&token, &domain, &cookies);
 
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&channels_pattern).await {
-        tracing::warn!("discord_callback: redis DEL channels error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
     // Check if we're in development mode
     let is_development = std::env::var("ENVIRONMENT")

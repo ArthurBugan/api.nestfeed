@@ -170,15 +170,7 @@ pub async fn patch_channels_batch(
         .await
         .map_err(AppError::SeaORM)?;
 
-    let patterns = vec![
-        format!("user:{}:group:*", user_id),
-        format!("user:{}:channels:*", user_id),
-        format!("user:{}:animes:*", user_id),
-    ];
-    
-    for pattern in patterns {
-        redis_cache.del_pattern(&pattern).await.map_err(AppError::ExternalService)?;
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(ApiResponse::success(updated_channels)))
 }

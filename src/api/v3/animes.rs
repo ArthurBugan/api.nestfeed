@@ -48,13 +48,9 @@ pub async fn all_animes_v3(
     let limit = params.limit.unwrap_or(25).clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let cache_key = format!(
-        "user:{}:animes:{}:{}:{}",
-        user_id,
-        page,
+    let cache_key = redis_cache.user_key(&user_id, &format!("animes:{}:{}:{}", page,
         limit,
-        params.search.clone().unwrap_or_default()
-    );
+        params.search.clone().unwrap_or_default())).await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedAnimesResponse>(&cache_key)
@@ -210,7 +206,7 @@ pub async fn get_anime_v3(
 
     let user_id = get_user_id_from_token(auth_token).await?;
 
-    let cache_key = format!("user:{}:anime:{}", user_id, id);
+    let cache_key = redis_cache.user_key(&user_id, &format!("anime:{}", id)).await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<AnimeDetailResponse>(&cache_key)

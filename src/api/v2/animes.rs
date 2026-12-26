@@ -79,19 +79,13 @@ pub async fn all_animes(
     let limit = params.limit.unwrap_or(25).clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let cache_key = format!(
-        "user:{}:animes:{}:{}:{}",
-        user_id,
-        page,
-        limit,
-        params.search.clone().unwrap_or_default()
-    );
-
     let redis_cache = &inner.redis_cache;
-    if let Ok(cached) = redis_cache.get_json::<PaginatedAnimesResponse>(&cache_key).await {
-        if let Some(cached_response) = cached {
-            return Ok(Json(cached_response));
-        }
+    let cache_key = redis_cache.user_key(&user_id, &format!("v2_animes:{}:{}:{}", page,
+        limit,
+        params.search.clone().unwrap_or_default())).await;
+
+    if let Ok(Some(cached_response)) = redis_cache.get_json::<PaginatedAnimesResponse>(&cache_key).await {
+        return Ok(Json(cached_response));
     }
 
     let fetch_timeout = tokio::time::Duration::from_secs(10);

@@ -71,9 +71,7 @@ pub async fn replace_youtube_channels(
     bulk_insert_channels(&mut tx, user_id, channels).await?;
     tx.commit().await?;
 
-    if let Err(e) = inner.redis_cache.del_pattern(&format!("user:{}:channels:*", user_id)).await {
-        tracing::warn!("save_youtube_channels: redis DEL channels error: {:?}", e);
-    }
+    inner.redis_cache.invalidate_user(user_id).await;
     Ok(Json(json!({ "success": "true" })))
 }
 

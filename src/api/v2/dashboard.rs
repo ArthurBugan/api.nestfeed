@@ -44,12 +44,10 @@ pub async fn get_dashboard_total(
         }
     };
 
-    let cache_key = format!("user:{}:dashboard_total", user_id);
+    let cache_key = inner.redis_cache.user_key(&user_id, "dashboard_total").await;
 
-    if let Ok(cached) = inner.redis_cache.get_json::<DashboardTotalResponse>(&cache_key).await {
-        if let Some(counts) = cached {
-            return Ok(Json(ApiResponse::success(counts)));
-        }
+    if let Ok(Some(counts)) = inner.redis_cache.get_json::<DashboardTotalResponse>(&cache_key).await {
+        return Ok(Json(ApiResponse::success(counts)));
     }
 
     match sqlx::query_as::<_, DashboardTotalResponse>(

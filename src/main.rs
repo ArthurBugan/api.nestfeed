@@ -25,7 +25,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::HeaderName;
 use axum::Router;
 use axum::http::Method;
-use sea_orm::{Database, DatabaseConnection};
+use sea_orm::{DatabaseConnection, SqlxPostgresConnector};
 use sqlx::PgPool;
 use std::error::Error;
 use tower::ServiceBuilder;
@@ -203,9 +203,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         std::env::var("EMAIL")?,
     );
 
-    let database_url = std::env::var("DATABASE_URL")?;
     let db = init_db().await?;
-    let sea_db = Database::connect(&database_url).await?;
+    // SeaORM runs on the same pool, so the app holds one set of connections.
+    let sea_db = SqlxPostgresConnector::from_sqlx_postgres_pool(db.clone());
     let cfg = RedisConfig::from_url(std::env::var("REDIS_URL").unwrap());
     let redis_pool = cfg.create_pool(Some(Runtime::Tokio1)).unwrap();
     let redis_cache = RedisCache { pool: redis_pool };

@@ -115,24 +115,17 @@ pub async fn all_channels(
     let limit = params.limit.unwrap_or(25).clamp(1, 100); // Cap at 100 items per page
     let offset = (page - 1) * limit;
 
-    let cache_key = format!(
-        "user:{}:channels:{}:{}:{}",
-        user_id,
-        page,
-        limit,
-        params.search.clone().unwrap_or_default()
-    );
-
     let redis_cache = &inner.redis_cache;
-    if let Ok(cached) = redis_cache
+    let cache_key = redis_cache.user_key(&user_id, &format!("channels:{}:{}:{}", page,
+        limit,
+        params.search.clone().unwrap_or_default())).await;
+
+    if let Ok(Some(cached_response)) = redis_cache
         .get_json::<PaginatedChannelsResponse>(&cache_key)
         .await
     {
-        if let Some(cached_response) = cached {
-            if cached_response.data.is_empty() {
-            } else {
-                return Ok(Json(cached_response));
-            }
+        if !cached_response.data.is_empty() {
+            return Ok(Json(cached_response));
         }
     }
 
@@ -644,20 +637,7 @@ pub async fn patch_channel(
         fetched_channel
     };
 
-    let group_pattern = format!("user:{}:groups:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&group_pattern).await {
-        tracing::warn!("patch_channel: redis DEL group error: {:?}", e);
-    }
-
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&channels_pattern).await {
-        tracing::warn!("patch_channel: redis DEL channels error: {:?}", e);
-    }
-
-    let animes_pattern = format!("user:{}:animes:*", user_id);
-    if let Err(e) = inner.redis_cache.del_pattern(&animes_pattern).await {
-        tracing::warn!("patch_channel: redis DEL animes error: {:?}", e);
-    }
+    inner.redis_cache.invalidate_user(&user_id).await;
     Ok(Json(ApiResponse::success(updated_channel)))
 }
 
@@ -676,15 +656,13 @@ pub async fn all_channels_by_group_id(
         group_id
     );
 
-    let cache_key = format!("user:{}:group:{}:channels", user_id, group_id);
-    if let Ok(cached) = inner
+    let cache_key = inner.redis_cache.user_key(&user_id, &format!("group:{}:channels", group_id)).await;
+    if let Ok(Some(cached_response)) = inner
         .redis_cache
         .get_json::<Vec<ChannelWithGroup>>(&cache_key)
         .await
     {
-        if let Some(cached_response) = cached {
-            return Ok(cached_response);
-        }
+        return Ok(cached_response);
     }
 
     let channels = match tokio::time::timeout(
@@ -764,15 +742,13 @@ pub async fn get_channel_by_id(
         }
     };
 
-    let cache_key = format!("user:{}:channel:{}", user_id, channel_id);
-    if let Ok(cached) = inner
+    let cache_key = inner.redis_cache.user_key(&user_id, &format!("channel:{}", channel_id)).await;
+    if let Ok(Some(cached_response)) = inner
         .redis_cache
         .get_json::<ChannelWithGroup>(&cache_key)
         .await
     {
-        if let Some(cached_response) = cached {
-            return Ok(Json(ApiResponse::success(cached_response)));
-        }
+        return Ok(Json(ApiResponse::success(cached_response)));
     }
 
     let channel = match tokio::time::timeout(
@@ -890,10 +866,7 @@ pub async fn delete_channel(
                     channel_id
                 ))));
             }
-            redis_cache
-                .del_pattern(&format!("user:{}:group:*", user_id))
-                .await
-                .ok();
+            redis_cache.invalidate_user(&user_id).await;
             Ok(ApiResponse::success(format!(
                 "Channel {} deleted successfully",
                 channel_id
@@ -921,14 +894,6 @@ pub async fn delete_channel(
         }
     };
 
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&channels_pattern).await {
-        tracing::warn!("delete_channel: redis DEL channels error: {:?}", e);
-    }
-
-    let animes_pattern = format!("user:{}:animes:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&animes_pattern).await {
-        tracing::warn!("delete_channel: redis DEL animes error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
     Ok(Json(result.unwrap()))
 }

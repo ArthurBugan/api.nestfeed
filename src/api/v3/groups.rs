@@ -71,13 +71,9 @@ pub async fn all_groups_v3(
     let limit = params.limit.unwrap_or(10).clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let cache_key = format!(
-        "user:{}:groups:{}:{}:{}",
-        user_id,
-        page,
+    let cache_key = redis_cache.user_key(&user_id, &format!("groups:{}:{}:{}", page,
         limit,
-        params.search.clone().unwrap_or_default()
-    );
+        params.search.clone().unwrap_or_default())).await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedResponse<Group>>(&cache_key)
@@ -231,7 +227,7 @@ pub async fn create_channel_in_group(
     Path(group_id): Path<String>,
     Json(payload): Json<CreateChannelRequest>,
 ) -> Result<Json<ApiResponse<ChannelWithGroup>>, AppError> {
-    let InnerState { sea_db, .. } = inner;
+    let InnerState { sea_db, redis_cache, .. } = inner;
 
     // Authenticate user
     let auth_token = cookies
@@ -305,6 +301,7 @@ pub async fn create_channel_in_group(
     };
 
     let channel = new_channel.insert(&sea_db).await.map_err(AppError::SeaORM)?;
+    redis_cache.invalidate_user(&user_id).await;
 
     let channel_with_group = channels::Entity::find()
         .filter(channels::Column::Id.eq(&channel.id))
@@ -691,12 +688,8 @@ pub async fn get_groupshelf_groups(
     let limit = params.limit.unwrap_or(10).clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let cache_key = format!(
-        "user:{}:groupshelf:{}:{}",
-        user_id,
-        page,
-        limit,
-    );
+    let cache_key = redis_cache.user_key(&user_id, &format!("groupshelf:{}:{}", page,
+        limit)).await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedResponse<Group>>(&cache_key)
@@ -973,14 +966,7 @@ pub async fn copy_groupshelf_group(
         .map_err(AppError::SeaORM)?
         .ok_or_else(|| AppError::NotFound("Created group not found".to_string()))?;
 
-    let groupshelf_pattern = format!("user:{}:groupshelf:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&groupshelf_pattern).await {
-        tracing::warn!("copy_groupshelf_group: redis DEL groupshelf error: {:?}", e);
-    }
-    let groups_pattern = format!("user:{}:groups:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&groups_pattern).await {
-        tracing::warn!("copy_groupshelf_group: redis DEL groups error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
     let response_group = Group {
         id: Some(created_group.id),
@@ -1038,7 +1024,7 @@ pub async fn get_subgroups_by_channel(
 
     let user_id = get_user_id_from_token(auth_token).await?;
 
-    let cache_key = format!("user:{}:subgroups:{}", user_id, group_id);
+    let cache_key = redis_cache.user_key(&user_id, &format!("subgroups:{}", group_id)).await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<Vec<SubgroupFlat>>(&cache_key)

@@ -68,13 +68,9 @@ pub async fn all_websites_v3(
     let limit = params.limit.unwrap_or(25).clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let cache_key = format!(
-        "user:{}:websites:{}:{}:{}",
-        user_id,
-        page,
+    let cache_key = redis_cache.user_key(&user_id, &format!("websites:{}:{}:{}", page,
         limit,
-        params.search.clone().unwrap_or_default()
-    );
+        params.search.clone().unwrap_or_default())).await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedResponse<WebsiteChannel>>(&cache_key)

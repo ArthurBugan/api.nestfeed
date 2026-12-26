@@ -148,10 +148,7 @@ pub async fn apple_callback(
 
     setup_auth_cookie(&jwt_token, &domain, &cookies);
 
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&channels_pattern).await {
-        tracing::warn!("apple_callback: redis DEL channels error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
     let is_development = std::env::var("ENVIRONMENT")
         .unwrap_or_else(|_| "production".to_string())
@@ -245,10 +242,7 @@ pub async fn apple_mobile_auth(
 
     setup_auth_cookie(&jwt_token, &domain, &cookies);
 
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&channels_pattern).await {
-        tracing::warn!("apple_mobile_auth: redis DEL channels error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(ApiResponse::success(jwt_token)))
 }

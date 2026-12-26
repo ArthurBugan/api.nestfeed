@@ -141,6 +141,8 @@ pub async fn generate_share_link(
         }
     };
 
+    inner.redis_cache.invalidate_user(&user_id).await;
+
     let share_link_url = format!(
         "{}/share/{}/{}",
         std::env::var("GROUPIFY_HOST").unwrap_or_else(|_| "http://localhost:3000".to_string()),
@@ -347,10 +349,7 @@ fn copy_group_recursive(
     }
 
     // Invalidate Redis cache for groups
-    let groups_pattern = format!("user:{}:groups:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&groups_pattern).await {
-        tracing::warn!("copy_group_recursive: redis DEL groups error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
     // Recursively copy child groups
     let child_groups = sqlx::query_as::<_, Group>(
