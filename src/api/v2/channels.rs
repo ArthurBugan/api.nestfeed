@@ -494,12 +494,23 @@ pub async fn all_channels_by_group_id(
         return Ok(cached_response);
     }
 
-    let channels = timeout_query(fetch_channels_timeout, sqlx::query_as::<_, ChannelWithGroup>(
-            "SELECT c.*, g.name as group_name, g.icon as group_icon FROM channels c INNER JOIN users u ON u.id = c.user_id LEFT JOIN groups g ON g.id = c.group_id LEFT JOIN group_members gm ON g.id = gm.group_id WHERE (g.user_id = $1 OR gm.user_id = $1) AND c.group_id = $2 ORDER BY c.created_at DESC"
+    let channels = timeout_query(
+        fetch_channels_timeout,
+        sqlx::query_as::<_, ChannelWithGroup>(
+            r#"SELECT c.*, g.name AS group_name, g.icon AS group_icon
+               FROM channels c
+               JOIN groups g ON g.id = c.group_id
+               WHERE c.group_id = $2
+                 -- EXISTS, not a join: a join returned each channel once per member.
+                 AND (g.user_id = $1 OR EXISTS (
+                       SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = $1))
+               ORDER BY c.created_at DESC"#,
         )
         .bind(&user_id)
         .bind(&group_id)
-        .fetch_all(&db)).await?;
+        .fetch_all(&db),
+    )
+    .await?;
 
     if !channels.is_empty() {
         if let Err(e) = inner.redis_cache.set_json(&cache_key, &channels, 300).await {
@@ -629,4 +640,36 @@ pub async fn delete_channel(
 
     redis_cache.invalidate_user(&user_id).await;
     Ok(Json(result.unwrap()))
+}
+
+#[cfg(test)]
+mod group_listing_tests {
+    use super::*;
+    use crate::test_support::fixtures;
+
+    #[tokio::test]
+    async fn owner_sees_each_channel_once_however_many_members() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let owner = fixtures::user(p, None).await;
+        let group = fixtures::group(p, &owner).await;
+        for _ in 0..3 {
+            let member = fixtures::user(p, None).await;
+            fixtures::member(p, &group, &member, "viewer").await;
+        }
+        fixtures::channel(p, &owner, &group).await;
+        fixtures::channel(p, &owner, &group).await;
+
+        let channels =
+            all_channels_by_group_id(State(db.inner_state()), Path(group.clone()), owner.clone())
+                .await
+                .unwrap();
+        assert_eq!(channels.len(), 2);
+
+        let stranger = fixtures::user(p, None).await;
+        let none = all_channels_by_group_id(State(db.inner_state()), Path(group), stranger)
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+    }
 }

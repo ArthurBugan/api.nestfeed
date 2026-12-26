@@ -1,3 +1,4 @@
+use crate::api::common::group_copy::copy_group_tree;
 use crate::api::common::middleware::AuthUser;
 use crate::api::common::page_window;
 use crate::api::common::permissions::{require_group_role, GroupRole};
@@ -692,134 +693,16 @@ pub async fn copy_groupshelf_group(
         ));
     }
 
-    let now = Utc::now().fixed_offset();
-    let naive_now = now.naive_utc();
-
-    async fn copy_group_with_children(
-        sea_db: &sea_orm::DatabaseConnection,
-        source_group: &groups::Model,
-        user_id: &str,
-        now: chrono::NaiveDateTime,
-        parent_id_map: &mut std::collections::HashMap<String, String>,
-    ) -> Result<String, AppError> {
-        let new_group_id = Uuid::new_v4().to_string();
-
-        let new_group = groups::ActiveModel {
-            id: Set(new_group_id.clone()),
-            name: Set(source_group.name.clone()),
-            icon: Set(source_group.icon.clone()),
-            user_id: Set(user_id.to_string()),
-            description: Set(source_group.description.clone()),
-            category: Set(source_group.category.clone()),
-            // The copy is a new top-level group of the caller's; keeping the
-            // source's parent would attach it to someone else's group.
-            parent_id: Set(None),
-            nesting_level: Set(source_group.nesting_level),
-            display_order: Set(source_group.display_order),
-            enable_groupshelf: Set(Some(false)),
-            created_at: Set(Some(now)),
-            updated_at: Set(Some(now)),
-        };
-
-        let _created_group = new_group.insert(sea_db).await?;
-
-        let channels = channels::Entity::find()
-            .filter(channels::Column::GroupId.eq(&source_group.id))
-            .all(sea_db)
-            .await?;
-
-        for channel in channels {
-            let new_channel_id = Uuid::new_v4().to_string();
-            let new_channel = channels::ActiveModel {
-                id: Set(new_channel_id),
-                group_id: Set(new_group_id.clone()),
-                user_id: Set(user_id.to_string()),
-                name: Set(channel.name),
-                thumbnail: Set(channel.thumbnail),
-                channel_id: Set(channel.channel_id),
-                content_type: Set(channel.content_type),
-                url: Set(channel.url),
-                new_content: Set(channel.new_content),
-                created_at: Set(Some(now)),
-                updated_at: Set(Some(now)),
-            };
-            new_channel.insert(sea_db).await?;
-        }
-
-        parent_id_map.insert(source_group.id.clone(), new_group_id.clone());
-
-        Ok(new_group_id)
-    }
-
-    let mut parent_id_map = std::collections::HashMap::new();
-    let _root_group_id = copy_group_with_children(
-        &sea_db,
-        &source_group,
+    let new_root = copy_group_tree(
+        sea_db.get_postgres_connection_pool(),
+        &source_group.id,
         &user_id,
-        naive_now,
-        &mut parent_id_map,
+        &source_group.name,
     )
     .await?;
 
-    let mut to_process: Vec<String> = vec![source_group.id.clone()];
-    while let Some(current_parent_id) = to_process.pop() {
-        let children = groups::Entity::find()
-            .filter(groups::Column::ParentId.eq(&current_parent_id))
-            .all(&sea_db)
-            .await?;
-
-        for child in children {
-            if let Some(new_parent_id) = parent_id_map.get(&current_parent_id) {
-                let new_child_id = Uuid::new_v4().to_string();
-
-                let new_child = groups::ActiveModel {
-                    id: Set(new_child_id.clone()),
-                    name: Set(child.name),
-                    icon: Set(child.icon),
-                    user_id: Set(user_id.clone()),
-                    description: Set(child.description),
-                    category: Set(child.category),
-                    parent_id: Set(Some(new_parent_id.clone())),
-                    nesting_level: Set(child.nesting_level),
-                    display_order: Set(child.display_order),
-                    enable_groupshelf: Set(Some(false)),
-                    created_at: Set(Some(naive_now)),
-                    updated_at: Set(Some(naive_now)),
-                };
-
-                let _created_child = new_child.insert(&sea_db).await?;
-
-                let child_channels = channels::Entity::find()
-                    .filter(channels::Column::GroupId.eq(&child.id))
-                    .all(&sea_db)
-                    .await?;
-
-                for channel in child_channels {
-                    let new_channel_id = format!("{}/{}", user_id, Uuid::new_v4());
-                    let new_channel = channels::ActiveModel {
-                        id: Set(new_channel_id),
-                        group_id: Set(new_child_id.clone()),
-                        user_id: Set(user_id.clone()),
-                        name: Set(channel.name),
-                        thumbnail: Set(channel.thumbnail),
-                        channel_id: Set(channel.channel_id),
-                        content_type: Set(channel.content_type),
-                        url: Set(channel.url),
-                        new_content: Set(channel.new_content),
-                        created_at: Set(Some(naive_now)),
-                        updated_at: Set(Some(naive_now)),
-                    };
-                    new_channel.insert(&sea_db).await?;
-                }
-
-                parent_id_map.insert(child.id.clone(), new_child_id);
-                to_process.push(child.id);
-            }
-        }
-    }
-
     let created_group = groups::Entity::find()
-        .filter(groups::Column::Id.eq(parent_id_map.get(&source_group.id).unwrap()))
+        .filter(groups::Column::Id.eq(&new_root))
         .one(&sea_db)
         .await?
         .ok_or_else(|| AppError::NotFound("Created group not found".to_string()))?;

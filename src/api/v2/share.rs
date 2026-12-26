@@ -9,12 +9,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
+use crate::api::common::group_copy::copy_group_tree;
 use crate::api::common::limits::enforce_group_sharing_allowed;
 use crate::api::v2::groups::Group;
-use crate::api::{common::cache::RedisCache, v2::channels::all_channels_by_group_id};
 use crate::api::{common::ApiResponse, v2::channels::ChannelWithGroup};
 use crate::{errors::AppError, InnerState};
-use futures::future::BoxFuture;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,204 +109,69 @@ pub async fn generate_share_link(
     })))
 }
 
-#[tracing::instrument(name = "Get share link details", skip(inner))]
-pub async fn get_share_link(
-    AuthUser { user_id, .. }: AuthUser,
-    State(inner): State<InnerState>,
-    Path(link_code): Path<String>,
-) -> Json<ApiResponse<ConsumedShareLinkResponse>> {
-    let InnerState { db, .. } = inner.clone();
-
-    // 1. Find the share link in the database
-    let share_link = match sqlx::query_as::<_, ShareLink>(
+/// A live (unexpired) share link with its group and the group's channels.
+async fn load_share_link(
+    db: &sqlx::PgPool,
+    link_code: &str,
+    link_type: Option<&str>,
+) -> Result<(ShareLink, Group, Vec<ChannelWithGroup>), AppError> {
+    let share_link = sqlx::query_as::<_, ShareLink>(
         r#"
         SELECT id, group_id, link_code, link_type, permission, created_at, expires_at
         FROM share_links
-        WHERE link_code = $1
+        WHERE link_code = $1 AND ($2::text IS NULL OR link_type = $2)
         "#,
     )
-    .bind(&link_code)
-    .fetch_optional(&db)
-    .await
+    .bind(link_code)
+    .bind(link_type)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Share link not found".to_string()))?;
+
+    if share_link
+        .expires_at
+        .is_some_and(|expires_at| Utc::now().naive_utc() > expires_at)
     {
-        Ok(share_link) => share_link,
-        Err(e) => {
-            tracing::error!(
-                "get_share_link: Database error while fetching share link {}: {:?}",
-                link_code,
-                e
-            );
-            return Json(ApiResponse::error(format!("Database error: {}", e)));
-        }
-    };
-
-    let share_link = match share_link {
-        Some(link) => link,
-        None => return Json(ApiResponse::error("Share link not found".to_string())),
-    };
-
-    // 2. Check if the link has expired
-    if let Some(expires_at) = share_link.expires_at {
-        if Utc::now().naive_utc() > expires_at {
-            return Json(ApiResponse::error("Share link has expired".to_string()));
-        }
+        return Err(AppError::NotFound("Share link has expired".to_string()));
     }
 
-    // 3. Retrieve group details
-    let original_group = match sqlx::query_as::<_, Group>(r#"SELECT * FROM groups WHERE id = $1"#)
+    let group = sqlx::query_as::<_, Group>("SELECT * FROM groups WHERE id = $1")
         .bind(&share_link.group_id)
-        .fetch_one(&db)
-        .await
-    {
-        Ok(group) => group,
-        Err(e) => {
-            tracing::error!(
-                "get_share_link: Database error while fetching group {}: {:?}",
-                share_link.group_id,
-                e
-            );
-            return Json(ApiResponse::error(format!("Database error: {}", e)));
-        }
-    };
+        .fetch_one(db)
+        .await?;
 
-    // 4. Retrieve all channels for the original group
-    let original_channels = match all_channels_by_group_id(
-        State(inner.clone()),
-        Path(original_group.id.clone().unwrap_or_default()),
-        user_id.clone(),
+    // Holding the link is what grants the look: the caller isn't a member
+    // yet, so this doesn't filter by membership (which made it come back
+    // empty).
+    let channels = sqlx::query_as::<_, ChannelWithGroup>(
+        r#"SELECT c.*, g.name AS group_name, g.icon AS group_icon
+           FROM channels c JOIN groups g ON g.id = c.group_id
+           WHERE c.group_id = $1
+           ORDER BY c.created_at DESC"#,
     )
-    .await
-    {
-        Ok(channels) => channels,
-        Err(e) => {
-            return Json(ApiResponse::error(format!(
-                "Failed to retrieve channels: {}",
-                e
-            )))
-        }
-    };
-    let channel_count = original_channels.len() as i64;
+    .bind(&share_link.group_id)
+    .fetch_all(db)
+    .await?;
 
-    Json(ApiResponse::success(ConsumedShareLinkResponse {
-        group_id: original_group.id.unwrap_or_default(),
-        group_name: original_group.name,
-        group_description: original_group.description,
+    Ok((share_link, group, channels))
+}
+
+#[tracing::instrument(name = "Get share link details", skip(inner))]
+pub async fn get_share_link(
+    _user: AuthUser,
+    State(inner): State<InnerState>,
+    Path(link_code): Path<String>,
+) -> Result<Json<ApiResponse<ConsumedShareLinkResponse>>, AppError> {
+    let (share_link, group, channels) = load_share_link(&inner.db, &link_code, None).await?;
+    Ok(Json(ApiResponse::success(ConsumedShareLinkResponse {
+        group_id: group.id.unwrap_or_default(),
+        group_name: group.name,
+        group_description: group.description,
         link_type: share_link.link_type,
         permission: share_link.permission,
-        channel_count,
-        channels: original_channels,
-    }))
-}
-
-async fn copy_channels_for_group(
-    db: &sqlx::PgPool,
-    target_group_id: String,
-    channels_to_copy: Vec<ChannelWithGroup>,
-    user_id: String,
-) -> Result<(), AppError> {
-    for channel in channels_to_copy {
-        sqlx::query!(
-            r#"
-            INSERT INTO channels (id, group_id, name, thumbnail, new_content, channel_id, user_id, url, content_type)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            "#,
-            Uuid::new_v4().to_string(),
-            target_group_id,
-            channel.name,
-            channel.thumbnail,
-            false,
-            channel.channel_id,
-            user_id,
-            channel.url,
-            channel.content_type,
-        )
-        .execute(db)
-        .await?;
-    }
-    Ok(())
-}
-
-fn copy_group_recursive(
-    db: &sqlx::PgPool,
-    redis_cache: &RedisCache,
-    original_group: &Group,
-    new_parent_id: Option<String>,
-    user_id: String,
-) -> BoxFuture<'static, Result<Group, AppError>> {
-    let db = db.clone();
-    let original_group = original_group.clone();
-    let redis_cache = redis_cache.clone();
-    Box::pin(async move {
-        let new_group_id = Uuid::new_v4().to_string();
-        let new_group_name = format!("Copy of {}", original_group.name);
-
-        let new_group = sqlx::query_as::<_, Group>(
-        r#"
-        INSERT INTO groups (id, name, icon, user_id, description, category, parent_id, nesting_level, display_order)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id, created_at, updated_at, name, icon, user_id, description, category, parent_id, nesting_level, display_order
-        "#,
-    )
-    .bind(&new_group_id)
-    .bind(&new_group_name)
-    .bind(&original_group.icon)
-    .bind(&user_id)
-    .bind(&original_group.description)
-    .bind(&original_group.category)
-    .bind(&new_parent_id)
-    .bind(original_group.nesting_level)
-    .bind(original_group.display_order)
-    .fetch_one(&db)
-    .await?;
-
-        let original_channels_for_copy = sqlx::query_as::<_, ChannelWithGroup>(
-        "SELECT c.*, g.name as group_name, g.icon as group_icon FROM channels c INNER JOIN users u ON u.id = c.user_id LEFT JOIN groups g ON g.id = c.group_id WHERE u.id = $1 AND c.group_id = $2 ORDER BY c.created_at DESC"
-    )
-    .bind(&user_id)
-    .bind(&original_group.id)
-    .fetch_all(&db)
-    .await?;
-
-        // Copy channels for this new group
-        if let Err(e) = copy_channels_for_group(
-            &db,
-            new_group.id.clone().unwrap_or_default(),
-            original_channels_for_copy,
-            user_id.clone(),
-        )
-        .await
-        {
-            tracing::error!("Failed to copy channels for new group recursively: {}", e);
-            return Err(AppError::Database(
-                anyhow::Error::from(e).context("Failed to copy channels"),
-            ));
-        }
-
-        // Invalidate Redis cache for groups
-        redis_cache.invalidate_user(&user_id).await;
-
-        // Recursively copy child groups
-        let child_groups = sqlx::query_as::<_, Group>(
-            r#"SELECT * FROM groups WHERE parent_id = $1 AND user_id = $2"#,
-        )
-        .bind(&original_group.id)
-        .bind(&user_id)
-        .fetch_all(&db)
-        .await?;
-
-        for child_group in child_groups {
-            copy_group_recursive(
-                &db,
-                &redis_cache,
-                &child_group,
-                new_group.id.clone(),
-                user_id.clone(),
-            )
-            .await?;
-        }
-
-        Ok(new_group)
-    })
+        channel_count: channels.len() as i64,
+        channels,
+    })))
 }
 
 #[tracing::instrument(name = "Consume share link", skip(inner))]
@@ -315,185 +179,225 @@ pub async fn consume_share_link(
     AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path((link_type, link_code)): Path<(String, String)>,
-) -> Json<ApiResponse<ConsumedShareLinkResponse>> {
-    let InnerState { db, .. } = inner.clone();
+) -> Result<Json<ApiResponse<ConsumedShareLinkResponse>>, AppError> {
+    let db = &inner.db;
+    let (share_link, group, channels) = load_share_link(db, &link_code, Some(&link_type)).await?;
+    let group_id = group.id.clone().unwrap_or_default();
 
-    // 1. Find the share link in the database
-    let share_link = match sqlx::query_as::<_, ShareLink>(
-        r#"
-        SELECT id, group_id, link_code, link_type, permission, created_at, expires_at
-        FROM share_links
-        WHERE link_code = $1 AND link_type = $2
-        "#,
-    )
-    .bind(&link_code)
-    .bind(&link_type)
-    .fetch_optional(&db)
-    .await
-    {
-        Ok(link) => link,
-        Err(e) => {
-            tracing::error!("Failed to query share link from database: {:?}", e);
-            return Json(ApiResponse::error(format!("Database error: {}", e)));
+    let response = match share_link.link_type.as_str() {
+        "copy" => {
+            let copy_name = format!("Copy of {}", group.name);
+            let new_group_id = copy_group_tree(db, &group_id, &user_id, &copy_name).await?;
+            ConsumedShareLinkResponse {
+                group_id: new_group_id,
+                group_name: copy_name,
+                group_description: group.description,
+                link_type: share_link.link_type,
+                permission: share_link.permission,
+                channel_count: channels.len() as i64,
+                channels,
+            }
         }
+        kind @ ("view" | "edit" | "admin") => {
+            let role = match kind {
+                "view" => "viewer",
+                "edit" => "editor",
+                _ => "admin",
+            };
+            sqlx::query(
+                r#"
+                INSERT INTO group_members (id, group_id, user_id, role)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (group_id, user_id)
+                DO UPDATE SET role = EXCLUDED.role, updated_at = CURRENT_TIMESTAMP
+                "#,
+            )
+            .bind(Uuid::now_v7().to_string())
+            .bind(&group_id)
+            .bind(&user_id)
+            .bind(role)
+            .execute(db)
+            .await?;
+            ConsumedShareLinkResponse {
+                group_id,
+                group_name: group.name,
+                group_description: group.description,
+                link_type: share_link.link_type,
+                permission: Some(role.to_string()),
+                channel_count: channels.len() as i64,
+                channels,
+            }
+        }
+        _ => return Err(AppError::BadRequest("Unknown link type".to_string())),
     };
 
-    let share_link = match share_link {
-        Some(link) => link,
-        None => return Json(ApiResponse::error("Share link not found".to_string())),
-    };
+    inner.redis_cache.invalidate_user(&user_id).await;
+    Ok(Json(ApiResponse::success(response)))
+}
 
-    // 2. Check if the link has expired
-    if let Some(expires_at) = share_link.expires_at {
-        if Utc::now().naive_utc() > expires_at {
-            return Json(ApiResponse::error("Share link has expired".to_string()));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{auth_user, fixtures};
+
+    async fn link(pool: &sqlx::PgPool, group: &str, kind: &str) -> String {
+        let code = fixtures::new_id();
+        sqlx::query(
+            "INSERT INTO share_links (id, group_id, link_code, link_type, expires_at)
+             VALUES ($1, $2, $3, $4, now() + interval '1 day')",
+        )
+        .bind(fixtures::new_id())
+        .bind(group)
+        .bind(&code)
+        .bind(kind)
+        .execute(pool)
+        .await
+        .unwrap();
+        code
+    }
+
+    async fn count(pool: &sqlx::PgPool, sql: &'static str, arg: &str) -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(arg)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Owner's group with a subgroup: 2 channels on top, 1 below.
+    async fn shared_tree(pool: &sqlx::PgPool) -> (String, String) {
+        let owner = fixtures::user(pool, None).await;
+        let root = fixtures::group(pool, &owner).await;
+        let child = fixtures::group(pool, &owner).await;
+        sqlx::query("UPDATE groups SET parent_id = $1, nesting_level = 1 WHERE id = $2")
+            .bind(&root)
+            .bind(&child)
+            .execute(pool)
+            .await
+            .unwrap();
+        fixtures::channel(pool, &owner, &root).await;
+        fixtures::channel(pool, &owner, &root).await;
+        fixtures::channel(pool, &owner, &child).await;
+        (owner, root)
+    }
+
+    #[tokio::test]
+    async fn copy_link_copies_the_whole_tree_with_channels() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let (_, root) = shared_tree(p).await;
+        let code = link(p, &root, "copy").await;
+        let me = fixtures::user(p, None).await;
+        fixtures::subscribe(p, &me, "basic", None).await;
+        let email = fixtures::email_of(p, &me).await;
+
+        let Json(res) = consume_share_link(
+            auth_user(&email, &me),
+            State(db.inner_state()),
+            Path(("copy".into(), code)),
+        )
+        .await
+        .unwrap();
+        let copy = res.data.unwrap();
+        assert_eq!(
+            copy.channel_count, 2,
+            "the shared group's channels are listed"
+        );
+
+        assert_eq!(
+            count(p, "SELECT COUNT(*) FROM groups WHERE user_id = $1", &me).await,
+            2
+        );
+        assert_eq!(
+            count(p, "SELECT COUNT(*) FROM channels WHERE user_id = $1", &me).await,
+            3
+        );
+        assert_eq!(
+            count(p, "SELECT COUNT(*) FROM groups WHERE id = $1 AND parent_id IS NULL AND name LIKE 'Copy of %'", &copy.group_id).await,
+            1
+        );
+        assert_eq!(
+            count(
+                p,
+                "SELECT COUNT(*) FROM groups WHERE parent_id = $1",
+                &copy.group_id
+            )
+            .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_respects_the_plan_and_writes_nothing_when_refused() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let (_, root) = shared_tree(p).await;
+        let code = link(p, &root, "copy").await;
+        let me = fixtures::user(p, None).await;
+        fixtures::subscribe(p, &me, "free", None).await; // no subgroups
+        let email = fixtures::email_of(p, &me).await;
+
+        let res = consume_share_link(
+            auth_user(&email, &me),
+            State(db.inner_state()),
+            Path(("copy".into(), code)),
+        )
+        .await;
+        assert!(matches!(res, Err(AppError::Permission(_))));
+        assert_eq!(
+            count(p, "SELECT COUNT(*) FROM groups WHERE user_id = $1", &me).await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn collaboration_links_grant_roles_and_list_channels() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let (_, root) = shared_tree(p).await;
+        for (kind, role) in [("view", "viewer"), ("edit", "editor"), ("admin", "admin")] {
+            let code = link(p, &root, kind).await;
+            let me = fixtures::user(p, None).await;
+            let email = fixtures::email_of(p, &me).await;
+            let Json(res) = consume_share_link(
+                auth_user(&email, &me),
+                State(db.inner_state()),
+                Path((kind.into(), code)),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert_eq!(res.data.unwrap().channel_count, 2, "{kind}");
+            let granted: String = sqlx::query_scalar(
+                "SELECT role FROM group_members WHERE group_id = $1 AND user_id = $2",
+            )
+            .bind(&root)
+            .bind(&me)
+            .fetch_one(p)
+            .await
+            .unwrap();
+            assert_eq!(granted, role);
         }
     }
 
-    // 3. Retrieve group details
-    let original_group = match sqlx::query_as::<_, Group>(r#"SELECT * FROM groups WHERE id = $1"#)
-        .bind(&share_link.group_id)
-        .fetch_one(&db)
-        .await
-    {
-        Ok(group) => group,
-        Err(e) => {
-            tracing::error!("Failed to retrieve group details for share link: {:?}", e);
-            return Json(ApiResponse::error(format!("Database error: {}", e)));
-        }
-    };
-
-    let original_channels = match all_channels_by_group_id(
-        State(inner.clone()),
-        Path(original_group.id.clone().unwrap_or_default()),
-        user_id.clone(),
-    )
-    .await
-    {
-        Ok(channels) => channels,
-        Err(e) => {
-            return Json(ApiResponse::error(format!(
-                "Failed to retrieve channels: {}",
-                e
-            )))
-        }
-    };
-
-    // Now, based on link_type, we can implement the logic
-    match share_link.link_type.as_str() {
-        "copy" => {
-            // 5. Recursively copy the original group and its children
-            let new_group = match copy_group_recursive(
-                &db,
-                &inner.redis_cache,
-                &original_group,
-                None, // Top-level group has no new_parent_id
-                user_id.clone(),
-            )
-            .await
-            {
-                Ok(group) => group,
-                Err(e) => {
-                    tracing::error!("Failed to copy group recursively: {:?}", e);
-                    return Json(ApiResponse::error(format!("Database error: {}", e)));
-                }
-            };
-
-            Json(ApiResponse::success(ConsumedShareLinkResponse {
-                group_id: new_group.id.unwrap_or_default(),
-                group_name: new_group.name,
-                group_description: new_group.description,
-                link_type: share_link.link_type,
-                permission: share_link.permission,
-                channel_count: original_channels.len() as i64, // This count is for the original group's channels
-                channels: original_channels,
-            }))
-        }
-        "view" => {
-            let id = Uuid::now_v7().to_string();
-            if let Err(e) = sqlx::query!(
-                r#"
-                INSERT INTO group_members (id, group_id, user_id, role)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (group_id, user_id) DO UPDATE SET role = EXCLUDED.role, updated_at = CURRENT_TIMESTAMP
-                "#,
-                id,
-                original_group.id.clone().unwrap_or_default(),
-                user_id,
-                "viewer"
-            )
-            .execute(&db)
-            .await {
-                tracing::error!("Failed to grant viewer role: {:?}", e);
-                return Json(ApiResponse::error(format!("Database error: {}", e)));
-            };
-
-            Json(ApiResponse::success(ConsumedShareLinkResponse {
-                group_id: original_group.id.clone().unwrap_or_default(),
-                group_name: original_group.name,
-                group_description: original_group.description,
-                link_type: share_link.link_type,
-                permission: Some("viewer".to_string()), // Indicate the granted permission
-                channel_count: original_channels.len() as i64,
-                channels: original_channels.clone(),
-            }))
-        }
-        "edit" => {
-            let id = Uuid::now_v7().to_string();
-            if let Err(e) = sqlx::query!(
-                r#"
-                INSERT INTO group_members (id, group_id, user_id, role)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (group_id, user_id) DO UPDATE SET role = EXCLUDED.role, updated_at = CURRENT_TIMESTAMP
-                "#,
-                id,
-                original_group.id.clone().unwrap_or_default(),
-                user_id,
-                "editor"
-            )
-        .execute(&db)
-        .await {
-            tracing::error!("Failed to grant editor role: {:?}", e);
-            return Json(ApiResponse::error(format!("Database error: {}", e)));
-        };
-
-            Json(ApiResponse::success(ConsumedShareLinkResponse {
-                group_id: original_group.id.clone().unwrap_or_default(),
-                group_name: original_group.name,
-                group_description: original_group.description,
-                link_type: share_link.link_type,
-                permission: Some("editor".to_string()), // Indicate the granted permission
-                channel_count: original_channels.len() as i64,
-                channels: original_channels.clone(),
-            }))
-        }
-        "admin" => {
-            if let Err(e) = sqlx::query!(
-            r#"
-            INSERT INTO group_members (group_id, user_id, role)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (group_id, user_id) DO UPDATE SET role = EXCLUDED.role, updated_at = CURRENT_TIMESTAMP
-            "#,
-            original_group.id.clone().unwrap_or_default(),
-            user_id,
-            "admin"
+    #[tokio::test]
+    async fn expired_and_unknown_links_are_not_found() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let (_, root) = shared_tree(p).await;
+        let code = link(p, &root, "view").await;
+        sqlx::query(
+            "UPDATE share_links SET expires_at = now() - interval '1 minute' WHERE link_code = $1",
         )
-        .execute(&db)
-        .await {
-            tracing::error!("Failed to grant admin role: {:?}", e);
-            return Json(ApiResponse::error(format!("Database error: {}", e)));
-        };
-
-            Json(ApiResponse::success(ConsumedShareLinkResponse {
-                group_id: original_group.id.clone().unwrap_or_default(),
-                group_name: original_group.name,
-                group_description: original_group.description,
-                link_type: share_link.link_type,
-                permission: Some("admin".to_string()),
-                channel_count: original_channels.len() as i64,
-                channels: original_channels.clone(),
-            }))
+        .bind(&code)
+        .execute(p)
+        .await
+        .unwrap();
+        let me = fixtures::user(p, None).await;
+        let email = fixtures::email_of(p, &me).await;
+        for code in [code, "nope".to_string()] {
+            let res =
+                get_share_link(auth_user(&email, &me), State(db.inner_state()), Path(code)).await;
+            assert!(matches!(res, Err(AppError::NotFound(_))));
         }
-        _ => Json(ApiResponse::error("Unknown link type".to_string())),
     }
 }

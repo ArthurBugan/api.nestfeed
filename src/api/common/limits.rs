@@ -138,6 +138,42 @@ pub async fn enforce_group_creation_limit(
     Ok(())
 }
 
+/// Whether `user_id` may receive a copy of a group tree of `groups` groups,
+/// the largest holding `largest_group` channels.
+pub async fn enforce_group_copy_limit(
+    db: &sqlx::PgPool,
+    user_id: &str,
+    groups: i64,
+    largest_group: i64,
+) -> Result<(), AppError> {
+    let plan = get_active_plan_limits(db, user_id).await?;
+    let owned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(db)
+        .await?;
+    if groups > 1 && !plan.can_create_subgroups {
+        return Err(AppError::Permission(anyhow::anyhow!(
+            "Current plan does not allow subgroups"
+        )));
+    }
+    if owned + groups > plan.max_groups as i64 {
+        return Err(AppError::Permission(anyhow::anyhow!(
+            "Group limit exceeded for current plan: {} owned, {} to copy, {} allowed",
+            owned,
+            groups,
+            plan.max_groups
+        )));
+    }
+    if largest_group > plan.max_channels as i64 {
+        return Err(AppError::Permission(anyhow::anyhow!(
+            "Channel limit exceeded for current plan: a group holds {}, {} allowed",
+            largest_group,
+            plan.max_channels
+        )));
+    }
+    Ok(())
+}
+
 pub async fn enforce_group_sharing_allowed(
     db: &sqlx::PgPool,
     user_id: &str,

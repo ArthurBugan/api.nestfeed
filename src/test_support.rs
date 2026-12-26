@@ -163,7 +163,7 @@ pub mod fixtures {
     }
 
     pub async fn channel(pool: &PgPool, owner: &str, group_id: &str) {
-        sqlx::query("INSERT INTO channels (id, group_id, name, thumbnail, user_id) VALUES ($1, $2, 'c', 't', $3)")
+        sqlx::query("INSERT INTO channels (id, group_id, name, thumbnail, user_id, channel_id) VALUES ($1, $2, 'c', 't', $3, 'UC' || $1)")
             .bind(new_id())
             .bind(group_id)
             .bind(owner)
