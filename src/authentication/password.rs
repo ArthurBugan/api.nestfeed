@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use crate::email::EmailClient;
 use crate::InnerState;
+use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use axum::extract::{Path, State};
@@ -15,7 +16,6 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Executor, PgPool, Postgres, Transaction};
-use argon2::password_hash::rand_core::OsRng;
 
 #[derive(Deserialize)]
 pub struct Credentials {
@@ -34,26 +34,14 @@ pub async fn validate_credentials(
     credentials: &Credentials,
     pool: &PgPool,
 ) -> Result<String, AppError> {
-    tracing::info!(
-        "Starting credential validation for user: {}",
-        credentials.email
-    );
-
     let mut user_id = None;
-    let mut expected_password_hash = String::from(
-        "$argon2id$v=19$m=15000,t=2,p=1$\
+    let mut expected_password_hash = "$argon2id$v=19$m=15000,t=2,p=1$\
         gZiV/M1gPc22ElAH/Jh1Hw$\
         CWOrkoo7oJBQ/iyh7uJ0LO2aLEfrHwTWllSAxT0zRno"
-            .to_string(),
-    );
+        .to_string();
 
-    tracing::debug!("Using default password hash as fallback to prevent timing attacks");
-
-    tracing::debug!("Fetching stored credentials from database");
     match get_stored_credentials(&credentials.email, pool).await {
         Ok(user) => {
-            // If the Result is Ok, user will contain the User
-            tracing::debug!("Successfully retrieved user credentials from database");
             user_id = user.id;
 
             if user.encrypted_password.is_none() {
@@ -64,17 +52,18 @@ pub async fn validate_credentials(
             }
 
             expected_password_hash = user.encrypted_password.unwrap();
-            tracing::debug!("User found with ID: {:?}", user_id);
         }
         Err(error) => {
-            // If the Result is Err, error will contain the Error
             tracing::warn!("Failed to retrieve user credentials: {:?}", error);
             tracing::info!("Error: {:?}", error);
         }
     }
 
-    tracing::debug!("Verifying password hash");
-    verify_password_hash(&expected_password_hash, &credentials.password)?;
+    // Argon2 takes tens of milliseconds of CPU: keep it off the async workers.
+    let candidate = credentials.password.clone();
+    tokio::task::spawn_blocking(move || verify_password_hash(&expected_password_hash, &candidate))
+        .await
+        .map_err(|e| AppError::Unexpected(e.into()))??;
     tracing::info!("Password verification successful");
 
     match user_id {
@@ -102,47 +91,28 @@ pub async fn forget_password(
     State(inner): State<InnerState>,
     Json(user): Json<User>,
 ) -> Result<Json<Value>, AppError> {
-    tracing::info!("Starting password reset process for user: {}", user.email);
-
     let InnerState {
         email_client, db, ..
     } = inner;
 
-    tracing::debug!("Beginning database transaction");
     let mut transaction = db
         .begin()
         .await
         .context("Failed to begin database transaction.")?;
 
-    tracing::debug!("Retrieving user credentials from database");
     let user_id_obj = get_stored_credentials(&user.email, &db).await?;
-    tracing::debug!("User found with ID: {:?}", user_id_obj.id);
 
-    tracing::debug!("Generating password reset token");
     let subscription_token = generate_subscription_token();
-    tracing::debug!(
-        "Password reset token generated (length: {})",
-        subscription_token.len()
-    );
 
-    tracing::debug!("Storing reset token in database");
     store_token(&mut transaction, &user_id_obj.id, &subscription_token).await?;
 
-    tracing::debug!("Committing database transaction");
     transaction
         .commit()
         .await
         .context("Failed to commit database transaction.")?;
-    tracing::info!("Password reset token stored successfully");
 
-    tracing::debug!("Sending password reset email");
     send_forget_password_email(&email_client, user.clone(), &subscription_token).await?;
-    tracing::info!("Password reset email sent successfully to: {}", user.email);
 
-    tracing::info!(
-        "Password reset process completed successfully for user: {}",
-        user.email
-    );
     return Ok(Json(json!({ "success": true })));
 }
 
@@ -156,19 +126,14 @@ pub async fn send_forget_password_email(
     user: User,
     forget_password_token: &str,
 ) -> Result<reqwest::Response, AppError> {
-    tracing::info!("Preparing password reset email for user: {}", user.email);
-
     let confirmation_link = format!(
         "{}/forget-password/confirm/{}",
-        &String::from("https://nestfeed.app"),
+        String::from("https://nestfeed.app"),
         forget_password_token
     );
-    tracing::debug!("Generated confirmation link: {}", confirmation_link);
 
     let template_id = 3;
-    tracing::debug!("Using email template ID: {}", template_id);
 
-    tracing::debug!("Building email template model");
     let mut template_model = HashMap::new();
     template_model.insert("product_name".to_owned(), "Groupify".to_owned());
     template_model.insert("action_url".to_owned(), confirmation_link);
@@ -178,13 +143,11 @@ pub async fn send_forget_password_email(
         "https://nestfeed.app/login".to_owned(),
     );
 
-    tracing::debug!("Sending email via email client");
     let resp = email_client
         .send_email(&user.email, template_model, template_id)
         .await
         .context("Failed to send forget password email.")?;
 
-    tracing::info!("Password reset email sent successfully to: {}", user.email);
     Ok(resp)
 }
 
@@ -197,28 +160,16 @@ fn verify_password_hash(
     expected_password_hash: &str,
     password_candidate: &str,
 ) -> Result<(), AppError> {
-    tracing::debug!("Starting password hash verification");
-    tracing::debug!(
-        "Expected hash length: {}, candidate password length: {}",
-        expected_password_hash.len(),
-        password_candidate.len()
-    );
-
-    tracing::debug!("Parsing password hash in PHC format");
     let expected_password_hash = PasswordHash::new(expected_password_hash)
         .context("Failed to parse hash in PHC string format.")?;
 
-    tracing::debug!("Verifying password using Argon2");
     let result = Argon2::default()
         .verify_password(password_candidate.as_bytes(), &expected_password_hash)
         .context("Invalid password.")
         .map_err(AppError::Authentication);
 
     match result {
-        Ok(_) => {
-            tracing::debug!("Password verification successful");
-            Ok(())
-        }
+        Ok(_) => Ok(()),
         Err(ref e) => {
             tracing::warn!("Password verification failed: {:?}", e);
             result
@@ -236,33 +187,20 @@ pub async fn change_password(
     Path(forget_password_token): Path<String>,
     Json(password_change): Json<PasswordChange>,
 ) -> Result<Json<Value>, AppError> {
-    tracing::info!("Starting password change process");
-    tracing::debug!("Reset token length: {}", forget_password_token.len());
-
     let InnerState { db, .. } = inner;
 
-    tracing::debug!("Validating password reset token");
     let subscriber_id =
         get_password_confirmation_token_from_user(&db, forget_password_token).await?;
-    tracing::debug!(
-        "Password reset token validated for user ID: {:?}",
-        subscriber_id
-    );
 
-    tracing::debug!("Validating password confirmation match");
     if password_change.password != password_change.password_confirmation {
         tracing::warn!("Password confirmation mismatch");
         return Err(AppError::Validation(
             anyhow::anyhow!("Passwords are different").to_string(),
         ));
     }
-    tracing::debug!("Password confirmation validated successfully");
 
-    tracing::debug!("Computing new password hash");
     let password_hash = compute_password_hash(password_change.password).await?;
-    tracing::debug!("New password hash computed successfully");
 
-    tracing::debug!("Updating password in database");
     let result = sqlx::query_as::<_, User>(
         r#"UPDATE users
         SET encrypted_password = $1,
@@ -287,44 +225,25 @@ pub async fn change_password(
     }
 
     let success = String::from("Password changed");
-    tracing::info!("Password change process completed successfully");
 
     Ok(Json(json!({"data": success.to_string()})))
 }
 
 #[tracing::instrument(name = "Compute password hash", skip(password), fields(password_length = password.len()))]
 pub async fn compute_password_hash(password: String) -> Result<String, AppError> {
-    tracing::debug!("Starting password hash computation");
-    tracing::debug!("Password length: {}", password.len());
-
-    tracing::debug!("Generating random salt");
-    let salt = SaltString::generate(OsRng);
-    tracing::debug!("Salt generated successfully");
-
-    tracing::debug!("Creating Argon2 parameters (memory: 15000, iterations: 2, parallelism: 1)");
-    let params = Params::new(15000, 2, 1, None).map_err(|e| {
-        tracing::error!("Failed to create Argon2 parameters: {:?}", e);
-        AppError::Unexpected(anyhow::Error::new(e).context("Failed to create Argon2 params"))
-    })?;
-
-    tracing::debug!("Initializing Argon2 hasher with Argon2id algorithm");
-    let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-
-    tracing::debug!("Hashing password with Argon2");
-    let password_hash = hasher
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| {
-            tracing::error!("Failed to hash password: {:?}", e);
-            AppError::Unexpected(anyhow::Error::new(e).context("Failed to hash password"))
-        })?
-        .to_string();
-
-    tracing::debug!(
-        "Password hash computed successfully (length: {})",
-        password_hash.len()
-    );
-    tracing::info!("Password hash computation completed");
-    Ok(password_hash)
+    // Argon2 takes tens of milliseconds of CPU: keep it off the async workers.
+    tokio::task::spawn_blocking(move || {
+        let params = Params::new(15000, 2, 1, None).map_err(|e| {
+            AppError::Unexpected(anyhow::anyhow!("Failed to create Argon2 params: {e}"))
+        })?;
+        let salt = SaltString::generate(OsRng);
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password(password.as_bytes(), &salt)
+            .map(|hash| hash.to_string())
+            .map_err(|e| AppError::Unexpected(anyhow::anyhow!("Failed to hash password: {e}")))
+    })
+    .await
+    .map_err(|e| AppError::Unexpected(e.into()))?
 }
 
 #[tracing::instrument(
@@ -337,36 +256,18 @@ pub async fn store_token(
     subscriber_id: &Option<String>,
     subscription_token: &str,
 ) -> Result<(), AppError> {
-    tracing::info!(
-        "Storing password reset token for user ID: {:?}",
-        subscriber_id
-    );
-    tracing::debug!("Token length: {}", subscription_token.len());
-
-    tracing::debug!("Preparing database update query");
     let query = sqlx::query_as::<_, User>(r#" UPDATE users SET recovery_token = $1, recovery_sent_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $2"#)
-        .bind(&subscription_token)
+        .bind(subscription_token)
         .bind(subscriber_id);
 
-    tracing::debug!("Executing token storage query");
     let result = transaction
         .execute(query)
         .await
         .context("Failed to store token in database.")?;
 
-    tracing::debug!(
-        "Token storage query executed, rows affected: {}",
-        result.rows_affected()
-    );
-
     if result.rows_affected() == 0 {
         tracing::warn!(
             "No rows affected when storing token for user ID: {:?}",
-            subscriber_id
-        );
-    } else {
-        tracing::info!(
-            "Password reset token stored successfully for user ID: {:?}",
             subscriber_id
         );
     }
@@ -382,9 +283,15 @@ mod tests {
     #[tokio::test]
     async fn hash_round_trips_and_uses_argon2id() {
         let hash = compute_password_hash("s3cret-pass".into()).await.unwrap();
-        assert!(hash.starts_with("$argon2id$v=19$m=15000,t=2,p=1$"), "{hash}");
+        assert!(
+            hash.starts_with("$argon2id$v=19$m=15000,t=2,p=1$"),
+            "{hash}"
+        );
         assert!(verify_password_hash(&hash, "s3cret-pass").is_ok());
-        assert!(matches!(verify_password_hash(&hash, "wrong"), Err(AppError::Authentication(_))));
+        assert!(matches!(
+            verify_password_hash(&hash, "wrong"),
+            Err(AppError::Authentication(_))
+        ));
     }
 
     #[tokio::test]
@@ -400,7 +307,10 @@ mod tests {
     }
 
     async fn creds(email: String, password: &str) -> Credentials {
-        Credentials { email, password: password.to_string() }
+        Credentials {
+            email,
+            password: password.to_string(),
+        }
     }
 
     #[tokio::test]
@@ -420,7 +330,11 @@ mod tests {
     #[tokio::test]
     async fn unknown_email_fails_authentication() {
         let db = crate::test_db!();
-        let res = validate_credentials(&creds("ghost@test.local".into(), "whatever").await, &db.pool).await;
+        let res = validate_credentials(
+            &creds("ghost@test.local".into(), "whatever").await,
+            &db.pool,
+        )
+        .await;
         assert!(matches!(res, Err(AppError::Authentication(_))));
     }
 
@@ -439,12 +353,17 @@ mod tests {
         let user = fixtures::user(&db.pool, None).await;
 
         let mut tx = db.pool.begin().await.unwrap();
-        store_token(&mut tx, &Some(user.clone()), "reset-token-123").await.unwrap();
-        tx.commit().await.unwrap();
-
-        let found = crate::api::v1::user::get_password_confirmation_token_from_user(&db.pool, "reset-token-123".into())
+        store_token(&mut tx, &Some(user.clone()), "reset-token-123")
             .await
             .unwrap();
+        tx.commit().await.unwrap();
+
+        let found = crate::api::v1::user::get_password_confirmation_token_from_user(
+            &db.pool,
+            "reset-token-123".into(),
+        )
+        .await
+        .unwrap();
         assert_eq!(found, user);
     }
 
@@ -454,10 +373,36 @@ mod tests {
         let user = fixtures::user(&db.pool, None).await;
 
         let mut tx = db.pool.begin().await.unwrap();
-        store_token(&mut tx, &Some(user), "never-committed").await.unwrap();
+        store_token(&mut tx, &Some(user), "never-committed")
+            .await
+            .unwrap();
         tx.rollback().await.unwrap();
 
-        let res = crate::api::v1::user::get_password_confirmation_token_from_user(&db.pool, "never-committed".into()).await;
+        let res = crate::api::v1::user::get_password_confirmation_token_from_user(
+            &db.pool,
+            "never-committed".into(),
+        )
+        .await;
         assert!(res.is_err());
+    }
+}
+
+#[cfg(test)]
+mod reset_expiry_tests {
+    use crate::test_support::fixtures;
+
+    #[tokio::test]
+    async fn reset_token_expires_after_an_hour() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+        sqlx::query("UPDATE users SET recovery_token = 'old', recovery_sent_at = CURRENT_TIMESTAMP - INTERVAL '2 hours' WHERE id = $1")
+            .bind(&user)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let res =
+            crate::api::v1::user::get_password_confirmation_token_from_user(&db.pool, "old".into())
+                .await;
+        assert!(res.is_err(), "a two-hour-old reset token must be rejected");
     }
 }

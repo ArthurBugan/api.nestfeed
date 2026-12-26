@@ -34,11 +34,25 @@ cleanup() {
     return
   fi
   "$PG_BIN/pg_ctl" -D "$DATA_DIR" -m immediate stop >/dev/null 2>&1 || true
+  stop_redis
   rm -rf "$PWD/target/test-pg"
+}
+
+REDIS_PORT="${TEST_REDIS_PORT:-56379}"
+stop_redis() {
+  local pidfile="$PWD/target/test-pg/redis.pid"
+  if [[ -f "$pidfile" ]]; then
+    local pid
+    pid="$(cat "$pidfile")"
+    kill "$pid" 2>/dev/null || true
+    # Wait for it to exit, so it isn't writing files while they're deleted.
+    for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  fi
 }
 
 # A cluster left over from an interrupted run is stopped and wiped first.
 "$PG_BIN/pg_ctl" -D "$DATA_DIR" -m immediate stop >/dev/null 2>&1 || true
+stop_redis
 rm -rf "$PWD/target/test-pg"
 mkdir -p "$PWD/target/test-pg"
 trap cleanup EXIT
@@ -63,5 +77,14 @@ done
 export TEST_DATABASE_URL="$BASE_URL/postgres"
 # Tests must not talk to production Redis either.
 export REDIS_URL="redis://127.0.0.1:1/0"
+
+# Throwaway Redis for cache tests, when redis-server is installed: in-memory
+# only, local only, stopped on exit. Without it those tests skip.
+if command -v redis-server >/dev/null; then
+  redis-server --port "$REDIS_PORT" --bind 127.0.0.1 --save '' --appendonly no \
+    --daemonize yes --pidfile "$PWD/target/test-pg/redis.pid" \
+    --logfile "$PWD/target/test-pg/redis.log" >/dev/null
+  export TEST_REDIS_URL="redis://127.0.0.1:$REDIS_PORT/0"
+fi
 
 cargo test "$@"

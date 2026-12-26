@@ -22,9 +22,6 @@ pub struct Claims {
     exp: usize,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-pub struct Counter(pub(crate) usize);
-
 #[derive(serde::Deserialize, TryFromMultipart)]
 pub struct FormData {
     email: String,
@@ -37,7 +34,6 @@ pub async fn login_user(
     State(inner): State<InnerState>,
     form: Json<FormData>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
-    tracing::info!("Starting login process for user: {}", form.email);
     let InnerState { db, .. } = inner;
 
     let credentials = Credentials {
@@ -45,19 +41,10 @@ pub async fn login_user(
         password: form.password.clone(),
     };
 
-    tracing::debug!("Validating user credentials");
     let user_id = validate_credentials(&credentials, &db).await?;
 
-    tracing::info!(
-        "Credentials validated successfully for user: {}",
-        form.email
-    );
-
-    tracing::debug!("Generating JWT token for user: {}", form.email);
     let token = generate_token(&credentials.email, &user_id)?;
-    tracing::debug!("JWT token generated successfully");
 
-    tracing::debug!("Retrieving GROUPIFY_HOST environment variable");
     let domain = std::env::var("GROUPIFY_HOST").map_err(|e| {
         tracing::error!("GROUPIFY_HOST environment variable not set: {:?}", e);
         AppError::Unexpected(anyhow::anyhow!(e).context("GROUPIFY_HOST env var not set"))
@@ -66,37 +53,28 @@ pub async fn login_user(
     // Use the utility function instead of duplicated code
     setup_auth_cookie(&token.clone(), &domain, &cookies);
 
-    tracing::info!("Login completed successfully for user: {}", form.email);
     Ok(Json(ApiResponse::success(token.clone())))
 }
 
 #[tracing::instrument(name = "User logout", skip(cookies))]
 pub async fn logout_user(cookies: Cookies) -> Result<Json<Value>, AppError> {
-    tracing::info!("Starting logout process");
-
-    tracing::debug!("Creating removal cookie for auth-token");
-    let mut cookie = Cookie::named("auth-token");
+    let mut cookie = Cookie::from("auth-token");
     cookie.set_same_site(SameSite::None);
     cookie.set_path("/");
     cookie.set_secure(true);
     cookie.make_removal();
 
     cookies.remove(cookie);
-    tracing::info!("Logout completed successfully");
     Ok(Json(json!({ "data": "logout completed" })))
 }
 
 #[tracing::instrument(name = "Generate JWT token", skip(username, user_id), fields(username = %username, user_id = %user_id))]
 pub fn generate_token(username: &str, user_id: &str) -> Result<String, AppError> {
-    tracing::debug!("Starting JWT token generation for user: {}", username);
-
-    tracing::debug!("Retrieving PAS_TKN environment variable");
     let key = std::env::var("PAS_TKN").map_err(|e| {
         tracing::error!("PAS_TKN environment variable not set: {:?}", e);
         AppError::Unexpected(anyhow::anyhow!(e).context("PAS_TKN env var not set"))
     })?;
 
-    tracing::debug!("Creating JWT claims for user: {}", username);
     let claims = Claims {
         user_id: user_id.to_owned(),
         sub: username.to_owned(),
@@ -104,7 +82,6 @@ pub fn generate_token(username: &str, user_id: &str) -> Result<String, AppError>
         exp: (chrono::Utc::now() + chrono::Duration::days(90)).timestamp() as usize,
     };
 
-    tracing::debug!("Encoding JWT token");
     let header = Header::new(Algorithm::HS256);
     let token =
         encode(&header, &claims, &EncodingKey::from_secret(key.as_bytes())).map_err(|e| {
@@ -112,6 +89,5 @@ pub fn generate_token(username: &str, user_id: &str) -> Result<String, AppError>
             AppError::Unexpected(anyhow::Error::new(e).context("Failed to encode JWT token"))
         })?;
 
-    tracing::debug!("JWT token generated successfully for user: {}", username);
     Ok(token)
 }

@@ -1,15 +1,18 @@
+use crate::api::common::middleware::AuthUser;
+use crate::api::common::page_window;
 use anyhow::Result;
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     Json,
 };
-use sea_orm::{ColumnTrait, EntityTrait, FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait, sea_query::Expr};
+use sea_orm::{
+    sea_query::Expr, ColumnTrait, EntityTrait, FromQueryResult, JoinType, QueryFilter, QuerySelect,
+    RelationTrait,
+};
 use serde::{Deserialize, Serialize};
-use tower_cookies::Cookies;
 
 use crate::{
     api::{
-        v1::user::get_user_id_from_token,
         common::{PaginatedResponse, PaginationInfo},
         v3::entities::{channels, groups},
     },
@@ -41,9 +44,9 @@ pub struct WebsitePaginationParams {
     pub search: Option<String>,
 }
 
-#[tracing::instrument(name = "Get all website channels", skip(cookies, inner))]
+#[tracing::instrument(name = "Get all website channels", skip(inner))]
 pub async fn all_websites_v3(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<WebsitePaginationParams>,
 ) -> Result<Json<PaginatedResponse<WebsiteChannel>>, AppError> {
@@ -53,28 +56,19 @@ pub async fn all_websites_v3(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
+    let (page, limit, offset) = page_window(params.page, params.limit, 25, 100);
 
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(25).max(1).min(100);
-    let offset = (page - 1) * limit;
-
-    let cache_key = format!(
-        "user:{}:websites:{}:{}:{}",
-        user_id,
-        page,
-        limit,
-        params.search.clone().unwrap_or_default()
-    );
+    let cache_key = redis_cache
+        .user_key(
+            &user_id,
+            &format!(
+                "websites:{}:{}:{}",
+                page,
+                limit,
+                params.search.clone().unwrap_or_default()
+            ),
+        )
+        .await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedResponse<WebsiteChannel>>(&cache_key)
@@ -92,7 +86,10 @@ pub async fn all_websites_v3(
         .column(channels::Column::UserId)
         .column(channels::Column::GroupId)
         .column(channels::Column::Name)
-        .expr_as(Expr::cust("COALESCE(channels.channel_id, '')"), "channel_id")
+        .expr_as(
+            Expr::cust("COALESCE(channels.channel_id, '')"),
+            "channel_id",
+        )
         .column(channels::Column::Thumbnail)
         .column(channels::Column::CreatedAt)
         .column(channels::Column::UpdatedAt)
@@ -114,31 +111,47 @@ pub async fn all_websites_v3(
     let websites: Vec<WebsiteChannel> = channels_q
         .into_model::<WebsiteChannel>()
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let total_count = websites.len() as i64;
     let start = offset as usize;
     let end = (start + limit as usize).min(websites.len());
-    let page_data = if start < websites.len() { websites[start..end].to_vec() } else { Vec::new() };
-
-    let total_pages = ((total_count as f64) / (limit as f64)).ceil() as u32;
-    let has_next = page < total_pages;
-    let has_prev = page > 1;
+    let page_data = if start < websites.len() {
+        websites[start..end].to_vec()
+    } else {
+        Vec::new()
+    };
 
     let response = PaginatedResponse {
         data: page_data,
-        pagination: PaginationInfo {
-            total: total_count,
-            page: page as u32,
-            limit: limit as u32,
-            total_pages,
-            has_next,
-            has_prev,
-        },
+        pagination: PaginationInfo::new(page, limit, total_count),
     };
 
     let _ = redis_cache.set_json(&cache_key, &response, 300).await;
 
     Ok(Json(response))
+}
+
+/// Deletes one of the user's websites (a channel of type "website").
+#[tracing::instrument(name = "Delete website", skip(inner))]
+pub async fn delete_website_v3(
+    AuthUser { user_id, .. }: AuthUser,
+    State(inner): State<InnerState>,
+    Path(website_id): Path<String>,
+) -> Result<Json<crate::api::common::ApiResponse<String>>, AppError> {
+    let deleted = sqlx::query(
+        "DELETE FROM channels WHERE id = $1 AND user_id = $2 AND content_type = 'website'",
+    )
+    .bind(&website_id)
+    .bind(&user_id)
+    .execute(&inner.db)
+    .await?
+    .rows_affected();
+    if deleted == 0 {
+        return Err(AppError::NotFound("Website not found".to_string()));
+    }
+    inner.redis_cache.invalidate_user(&user_id).await;
+    Ok(Json(crate::api::common::ApiResponse::success(
+        "Website deleted".to_string(),
+    )))
 }

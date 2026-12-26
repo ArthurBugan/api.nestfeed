@@ -15,6 +15,7 @@ const PER_PAGE: i32 = 50;
 const REQUEST_SPACING: Duration = Duration::from_millis(2500);
 const MAX_RETRIES: u32 = 4;
 const RUN_EVERY: chrono::Duration = chrono::Duration::days(7);
+const RETRY_AFTER_FAILURE: chrono::Duration = chrono::Duration::days(1);
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 
 const SEASON_QUERY: &str = r#"
@@ -101,7 +102,9 @@ pub fn parse_crunchyroll_url(url: &str) -> Option<(String, Option<String>)> {
         .split(['/', '?', '#'])
         .filter(|s| !s.is_empty())
         .collect();
-    let idx = segments.iter().position(|s| s.eq_ignore_ascii_case("series"))?;
+    let idx = segments
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case("series"))?;
     let id = segments.get(idx + 1)?;
     let valid = id.len() >= 6 && id.chars().all(|c| c.is_ascii_alphanumeric());
     if !valid {
@@ -255,7 +258,9 @@ pub fn rows_from_media(entries: &[(Season, i32, Media)]) -> Vec<AnimeRow> {
     let mut rows: Vec<AnimeRow> = grouped
         .into_iter()
         .filter_map(|(id, mut list)| {
-            list.sort_by_key(|((season, year, media), _)| (media.season_year.unwrap_or(*year), *season, media.id));
+            list.sort_by_key(|((season, year, media), _)| {
+                (media.season_year.unwrap_or(*year), *season, media.id)
+            });
             list.dedup_by_key(|((_, _, media), _)| media.id);
             let ((_, first_year, first), slug) = list.first()?;
             let ((_, _, latest), _) = list.last()?;
@@ -266,7 +271,10 @@ pub fn rows_from_media(entries: &[(Season, i32, Media)]) -> Vec<AnimeRow> {
                 .filter(|t| !t.trim().is_empty())
                 .or_else(|| first.title.romaji.clone())?;
             let airing = list.iter().any(|((_, _, m), _)| {
-                matches!(m.status.as_deref(), Some("RELEASING") | Some("NOT_YET_RELEASED"))
+                matches!(
+                    m.status.as_deref(),
+                    Some("RELEASING") | Some("NOT_YET_RELEASED")
+                )
             });
             let kind = match first.format.as_deref() {
                 Some("MOVIE") => "movie",
@@ -300,7 +308,10 @@ pub fn rows_from_media(entries: &[(Season, i32, Media)]) -> Vec<AnimeRow> {
                     .cover_image
                     .as_ref()
                     .and_then(|c| c.extra_large.clone().or_else(|| c.large.clone())),
-                wide_image_url: first.banner_image.clone().or_else(|| latest.banner_image.clone()),
+                wide_image_url: first
+                    .banner_image
+                    .clone()
+                    .or_else(|| latest.banner_image.clone()),
                 episode_count: {
                     let total: i32 = list.iter().filter_map(|((_, _, m), _)| m.episodes).sum();
                     (total > 0).then_some(total)
@@ -343,13 +354,17 @@ async fn fetch_page(client: &Client, season: Season, year: i32, page: i32) -> an
                     .map(|d| d.page)
                     .ok_or_else(|| anyhow::anyhow!("AniList response had no data"));
             }
-            Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS || resp.status().is_server_error() => resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .unwrap_or(Duration::from_secs(30 * attempt as u64)),
+            Ok(resp)
+                if resp.status() == StatusCode::TOO_MANY_REQUESTS
+                    || resp.status().is_server_error() =>
+            {
+                resp.headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(Duration::from_secs)
+                    .unwrap_or(Duration::from_secs(30 * attempt as u64))
+            }
             Ok(resp) => anyhow::bail!("AniList request failed with status {}", resp.status()),
             Err(e) if attempt < MAX_RETRIES => {
                 warn!("AniList request error (attempt {}): {}", attempt, e);
@@ -361,7 +376,10 @@ async fn fetch_page(client: &Client, season: Season, year: i32, page: i32) -> an
         if attempt >= MAX_RETRIES {
             anyhow::bail!("AniList kept rate limiting after {} attempts", attempt);
         }
-        warn!("AniList throttled {:?} {} page {}, retrying in {:?}", season, year, page, retry_after);
+        warn!(
+            "AniList throttled {:?} {} page {}, retrying in {:?}",
+            season, year, page, retry_after
+        );
         tokio::time::sleep(retry_after).await;
     }
 }
@@ -458,7 +476,11 @@ pub async fn upsert_rows(db: &PgPool, rows: &[AnimeRow]) -> anyhow::Result<(usiz
     Ok((inserted, updated))
 }
 
-pub async fn run_import(db: &PgPool, client: &Client, from_year: i32) -> anyhow::Result<ImportReport> {
+pub async fn run_import(
+    db: &PgPool,
+    client: &Client,
+    from_year: i32,
+) -> anyhow::Result<ImportReport> {
     let mut report = ImportReport::default();
     let mut entries = Vec::new();
     for (season, year) in seasons_to_import(from_year, Utc::now()) {
@@ -485,15 +507,26 @@ pub async fn run_import(db: &PgPool, client: &Client, from_year: i32) -> anyhow:
     Ok(report)
 }
 
+/// A good run waits a week. A partial or failed one waits a day: a season
+/// AniList keeps failing used to make the import rerun every hour, since
+/// only an "ok" run counted.
 async fn is_due(db: &PgPool) -> anyhow::Result<bool> {
-    let last: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT last_finished_at FROM job_runs WHERE name = $1 AND last_status = 'ok'",
+    let last: Option<(String, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT last_status, last_started_at, last_finished_at FROM job_runs WHERE name = $1",
     )
     .bind(JOB_NAME)
     .fetch_optional(db)
-    .await?
-    .flatten();
-    Ok(last.map(|t| Utc::now() - t >= RUN_EVERY).unwrap_or(true))
+    .await?;
+    let Some((status, started, finished)) = last else {
+        return Ok(true);
+    };
+    let (since, wait) = match status.as_str() {
+        "ok" => (finished, RUN_EVERY),
+        // "running" here is a run that died without finishing (the advisory
+        // lock already keeps two from overlapping).
+        _ => (finished.max(started), RETRY_AFTER_FAILURE),
+    };
+    Ok(since.is_none_or(|t| Utc::now() - t >= wait))
 }
 
 async fn run_if_due(db: &PgPool, client: &Client, from_year: i32) -> anyhow::Result<()> {
@@ -546,7 +579,12 @@ async fn run_if_due(db: &PgPool, client: &Client, from_year: i32) -> anyhow::Res
 
 pub fn spawn_scheduler(db: PgPool, client: Client) {
     let enabled = std::env::var("ANIME_IMPORT_ENABLED")
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
         .unwrap_or(true);
     if !enabled {
         info!("Anime import scheduler disabled");
@@ -584,11 +622,22 @@ mod tests {
             average_score: Some(82),
             genres: vec!["Action".into()],
             description: Some("A story.<br><br>(Source: Crunchyroll)".into()),
-            title: Title { romaji: Some(format!("{} romaji", title)), english: Some(title.into()) },
-            cover_image: Some(CoverImage { extra_large: Some(format!("https://img/{}.jpg", id)), large: None }),
+            title: Title {
+                romaji: Some(format!("{} romaji", title)),
+                english: Some(title.into()),
+            },
+            cover_image: Some(CoverImage {
+                extra_large: Some(format!("https://img/{}.jpg", id)),
+                large: None,
+            }),
             banner_image: None,
             external_links: url
-                .map(|u| vec![ExternalLink { site: Some("Crunchyroll".into()), url: Some(u.into()) }])
+                .map(|u| {
+                    vec![ExternalLink {
+                        site: Some("Crunchyroll".into()),
+                        url: Some(u.into()),
+                    }]
+                })
                 .unwrap_or_default(),
         }
     }
@@ -622,14 +671,22 @@ mod tests {
             parse_crunchyroll_url("https://www.crunchyroll.com/pt-br/series/gt00365589"),
             Some(("GT00365589".into(), None))
         );
-        assert_eq!(parse_crunchyroll_url("https://www.crunchyroll.com/trigun"), None);
-        assert_eq!(parse_crunchyroll_url("https://www.netflix.com/series/GXJHM3PK5"), None);
+        assert_eq!(
+            parse_crunchyroll_url("https://www.crunchyroll.com/trigun"),
+            None
+        );
+        assert_eq!(
+            parse_crunchyroll_url("https://www.netflix.com/series/GXJHM3PK5"),
+            None
+        );
     }
 
     #[test]
     fn cleans_anilist_descriptions() {
         assert_eq!(
-            clean_description("Line one<br>\n<i>Line</i> two &amp; more<br><br>(Source: Crunchyroll)"),
+            clean_description(
+                "Line one<br>\n<i>Line</i> two &amp; more<br><br>(Source: Crunchyroll)"
+            ),
             "Line one\n\nLine two & more"
         );
     }
@@ -638,8 +695,16 @@ mod tests {
     fn merges_seasons_of_the_same_crunchyroll_series() {
         let url = "https://www.crunchyroll.com/series/GXJHM3PK5/trigun-stampede";
         let entries = vec![
-            (Season::Winter, 2026, media(2, 2026, "TRIGUN STARGAZE", Some(url))),
-            (Season::Winter, 2025, media(1, 2025, "TRIGUN STAMPEDE", Some(url))),
+            (
+                Season::Winter,
+                2026,
+                media(2, 2026, "TRIGUN STARGAZE", Some(url)),
+            ),
+            (
+                Season::Winter,
+                2025,
+                media(1, 2025, "TRIGUN STAMPEDE", Some(url)),
+            ),
             (Season::Winter, 2026, media(3, 2026, "No Crunchyroll", None)),
         ];
         let rows = rows_from_media(&entries);
@@ -659,17 +724,24 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs ANIME_IMPORT_TEST_DATABASE_URL and network access to AniList"]
     async fn imports_a_real_season_idempotently() {
-        let url = std::env::var("ANIME_IMPORT_TEST_DATABASE_URL").expect("ANIME_IMPORT_TEST_DATABASE_URL");
+        let url = std::env::var("ANIME_IMPORT_TEST_DATABASE_URL")
+            .expect("ANIME_IMPORT_TEST_DATABASE_URL");
         let db = PgPool::connect(&url).await.unwrap();
         let client = Client::new();
         let media = fetch_season(&client, Season::Winter, 2026).await.unwrap();
-        let entries: Vec<_> = media.into_iter().map(|m| (Season::Winter, 2026, m)).collect();
+        let entries: Vec<_> = media
+            .into_iter()
+            .map(|m| (Season::Winter, 2026, m))
+            .collect();
         let rows = rows_from_media(&entries);
         assert!(!rows.is_empty());
 
         let (inserted, updated) = upsert_rows(&db, &rows).await.unwrap();
         let (inserted_again, updated_again) = upsert_rows(&db, &rows).await.unwrap();
-        println!("rows={} first=({inserted},{updated}) second=({inserted_again},{updated_again})", rows.len());
+        println!(
+            "rows={} first=({inserted},{updated}) second=({inserted_again},{updated_again})",
+            rows.len()
+        );
         assert_eq!(inserted + updated, rows.len());
         assert_eq!(inserted_again, 0);
         assert_eq!(updated_again, rows.len());
@@ -678,11 +750,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs ANIME_IMPORT_TEST_DATABASE_URL and network access to AniList"]
     async fn scheduler_records_runs_and_waits_a_week() {
-        let url = std::env::var("ANIME_IMPORT_TEST_DATABASE_URL").expect("ANIME_IMPORT_TEST_DATABASE_URL");
+        let url = std::env::var("ANIME_IMPORT_TEST_DATABASE_URL")
+            .expect("ANIME_IMPORT_TEST_DATABASE_URL");
         let db = PgPool::connect(&url).await.unwrap();
         let client = Client::new();
         let (_, current_year) = current_season(Utc::now());
-        sqlx::query("DELETE FROM job_runs WHERE name = $1").bind(JOB_NAME).execute(&db).await.unwrap();
+        sqlx::query("DELETE FROM job_runs WHERE name = $1")
+            .bind(JOB_NAME)
+            .execute(&db)
+            .await
+            .unwrap();
 
         run_if_due(&db, &client, current_year).await.unwrap();
         let (status, first_finished): (String, DateTime<Utc>) =
@@ -703,9 +780,46 @@ mod tests {
         assert_eq!(first_finished, second_finished);
     }
 
+    #[tokio::test]
+    async fn failed_runs_back_off_instead_of_retrying_hourly() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let set = |status: &'static str, hours_ago: i32| async move {
+            sqlx::query(
+                "INSERT INTO job_runs (name, last_started_at, last_finished_at, last_status)
+                 VALUES ($1, NOW() - make_interval(hours => $2), NOW() - make_interval(hours => $2), $3)
+                 ON CONFLICT (name) DO UPDATE SET last_started_at = EXCLUDED.last_started_at,
+                     last_finished_at = EXCLUDED.last_finished_at, last_status = EXCLUDED.last_status",
+            )
+            .bind(JOB_NAME)
+            .bind(hours_ago)
+            .bind(status)
+            .execute(p)
+            .await
+            .unwrap();
+        };
+        assert!(is_due(p).await.unwrap(), "never ran");
+        for (status, hours_ago, due) in [
+            ("ok", 2, false),
+            ("ok", 24 * 8, true),
+            ("partial", 2, false),
+            ("partial", 25, true),
+            ("error", 2, false),
+            ("error", 25, true),
+        ] {
+            set(status, hours_ago).await;
+            assert_eq!(is_due(p).await.unwrap(), due, "{status} {hours_ago}h ago");
+        }
+    }
+
     #[test]
     fn skips_adult_titles() {
-        let mut adult = media(9, 2026, "Adult", Some("https://www.crunchyroll.com/series/GABCDEF12/x"));
+        let mut adult = media(
+            9,
+            2026,
+            "Adult",
+            Some("https://www.crunchyroll.com/series/GABCDEF12/x"),
+        );
         adult.is_adult = Some(true);
         assert!(rows_from_media(&[(Season::Winter, 2026, adult)]).is_empty());
     }

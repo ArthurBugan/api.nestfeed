@@ -1,5 +1,5 @@
+use crate::api::common::middleware::AuthUser;
 use crate::api::common::ApiResponse;
-use crate::api::v1::user::get_user_id_from_token;
 use crate::errors::AppError;
 use crate::InnerState;
 use anyhow::Result;
@@ -7,7 +7,6 @@ use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use tower_cookies::Cookies;
 
 #[derive(Debug, Serialize, Deserialize, FromRow, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -21,36 +20,22 @@ pub struct DashboardTotalResponse {
 }
 
 pub async fn get_dashboard_total(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
 ) -> Result<Json<ApiResponse<DashboardTotalResponse>>, AppError> {
     let InnerState { db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
+    let cache_key = inner
+        .redis_cache
+        .user_key(&user_id, "dashboard_total")
+        .await;
 
-    let user_id = match get_user_id_from_token(auth_token).await {
-        Ok(user_id) => {
-            tracing::debug!("dashboard_total: Successfully extracted user_id from token");
-            user_id
-        }
-        Err(e) => {
-            tracing::error!(
-                "dashboard_total: Failed to extract user_id from token: {:?}",
-                e
-            );
-            return Err(AppError::from(e));
-        }
-    };
-
-    let cache_key = format!("user:{}:dashboard_total", user_id);
-
-    if let Ok(cached) = inner.redis_cache.get_json::<DashboardTotalResponse>(&cache_key).await {
-        if let Some(counts) = cached {
-            return Ok(Json(ApiResponse::success(counts)));
-        }
+    if let Ok(Some(counts)) = inner
+        .redis_cache
+        .get_json::<DashboardTotalResponse>(&cache_key)
+        .await
+    {
+        return Ok(Json(ApiResponse::success(counts)));
     }
 
     match sqlx::query_as::<_, DashboardTotalResponse>(

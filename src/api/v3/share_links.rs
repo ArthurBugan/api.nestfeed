@@ -1,3 +1,6 @@
+use crate::api::common::middleware::AuthUser;
+use crate::api::common::page_window;
+use crate::api::common::permissions::{require_group_role, GroupRole};
 use anyhow::Result;
 use axum::{
     extract::{Path, Query, State},
@@ -5,30 +8,20 @@ use axum::{
 };
 use chrono::{NaiveDateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, FromQueryResult,
-    JoinType, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, FromQueryResult, JoinType, Order,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set,
 };
 use serde::{Deserialize, Serialize};
-use tower_cookies::Cookies;
 use uuid::Uuid;
 
 use crate::{
     api::{
         common::{ApiResponse, PaginatedResponse, PaginationInfo},
-        v1::user::get_user_id_from_token,
         v3::entities::{group_members, groups, share_links},
     },
     errors::AppError,
     InnerState,
 };
-
-#[derive(Debug, Clone, Copy)]
-pub enum GroupPermission {
-    Owner,
-    Editor,
-    Admin,
-    Member,
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,36 +63,31 @@ pub struct ListShareLinksParams {
     pub search: Option<String>,
 }
 
-#[tracing::instrument(name = "List share links for user", skip(cookies, inner))]
+#[tracing::instrument(name = "List share links for user", skip(inner))]
 pub async fn list_share_links(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<ListShareLinksParams>,
 ) -> Result<Json<PaginatedResponse<ShareLinkResponse>>, AppError> {
-    let InnerState { sea_db, redis_cache, .. } = inner;
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
+    let (page, limit, offset) = page_window(params.page, params.limit, 20, 100);
 
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(20).max(1).min(100);
-    let offset = (page - 1) * limit;
-
-    let cache_key = format!(
-        "user:{}:share_links:{}:{}:{}",
-        user_id,
-        page,
-        limit,
-        params.search.clone().unwrap_or_default()
-    );
+    let cache_key = redis_cache
+        .user_key(
+            &user_id,
+            &format!(
+                "share_links:{}:{}:{}",
+                page,
+                limit,
+                params.search.clone().unwrap_or_default()
+            ),
+        )
+        .await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedResponse<ShareLinkResponse>>(&cache_key)
@@ -108,14 +96,22 @@ pub async fn list_share_links(
         return Ok(Json(cached));
     }
 
+    // A subquery, not a join on group_members: the join listed each link
+    // once per member of its group.
     let base_access = Condition::any()
         .add(groups::Column::UserId.eq(user_id.clone()))
-        .add(group_members::Column::UserId.eq(user_id.clone()));
+        .add(
+            groups::Column::Id.in_subquery(
+                sea_orm::sea_query::Query::select()
+                    .column(group_members::Column::GroupId)
+                    .from(group_members::Entity)
+                    .and_where(group_members::Column::UserId.eq(user_id.clone()))
+                    .to_owned(),
+            ),
+        );
 
-    // Count total records
     let mut count_q = share_links::Entity::find()
         .join(JoinType::LeftJoin, share_links::Relation::Groups.def())
-        .join(JoinType::LeftJoin, groups::Relation::GroupMembers.def())
         .filter(base_access.clone());
 
     if let Some(search) = &params.search {
@@ -129,23 +125,12 @@ pub async fn list_share_links(
         }
     }
 
-    let total_result_u64 = count_q
-        .select_only()
-        .column(share_links::Column::Id)
-        .distinct()
-        .count(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+    let total_result_u64 = count_q.count(&sea_db).await?;
 
     let total_result = total_result_u64.try_into().unwrap();
-    let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
-    let has_next = page < total_pages;
-    let has_prev = page > 1;
 
-    // Query data
     let mut data_q = share_links::Entity::find()
         .join(JoinType::LeftJoin, share_links::Relation::Groups.def())
-        .join(JoinType::LeftJoin, groups::Relation::GroupMembers.def())
         .filter(base_access)
         .select_only()
         .column(share_links::Column::Id)
@@ -175,57 +160,37 @@ pub async fn list_share_links(
     let share_links_result: Vec<ShareLinkResponse> = data_q
         .into_model::<ShareLinkResponse>()
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let response = PaginatedResponse {
         data: share_links_result,
-        pagination: PaginationInfo {
-            page,
-            limit,
-            total: total_result,
-            total_pages,
-            has_next,
-            has_prev,
-        },
+        pagination: PaginationInfo::new(page, limit, total_result),
     };
 
-    let _ = redis_cache
-        .set_json(&cache_key, &response, 300)
-        .await;
+    let _ = redis_cache.set_json(&cache_key, &response, 300).await;
 
     Ok(Json(response))
 }
 
-#[tracing::instrument(name = "Create share link", skip(cookies, inner, payload))]
+#[tracing::instrument(name = "Create share link", skip(inner, payload))]
 pub async fn create_share_link(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Json(payload): Json<CreateShareLinkRequest>,
 ) -> Result<Json<ApiResponse<ShareLinkResponse>>, AppError> {
-    let InnerState { sea_db, redis_cache, .. } = inner;
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-
-    let permission = check_group_permission(&sea_db, &payload.group_id, &user_id).await?;
-
-    match permission {
-        GroupPermission::Owner | GroupPermission::Admin | GroupPermission::Editor => {}
-        GroupPermission::Member => {
-            return Err(AppError::Permission(anyhow::anyhow!(
-                "You do not have permission to create share links in this group"
-            )))
-        }
-    }
+    require_group_role(
+        sea_db.get_postgres_connection_pool(),
+        &payload.group_id,
+        &user_id,
+        GroupRole::Editor,
+    )
+    .await?;
 
     let id = Uuid::new_v4().to_string();
     let created_at = Some(Utc::now().naive_utc());
@@ -238,10 +203,9 @@ pub async fn create_share_link(
         permission: Set(payload.permission),
         created_at: Set(created_at),
         expires_at: Set(payload.expires_at),
-        ..Default::default()
     };
 
-    new_share_link.insert(&sea_db).await.map_err(AppError::SeaORM)?;
+    new_share_link.insert(&sea_db).await?;
 
     let share_link_with_group = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(id.clone()))
@@ -258,42 +222,26 @@ pub async fn create_share_link(
         .column_as(groups::Column::Icon, "group_icon")
         .into_model::<ShareLinkResponse>()
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound("Failed to retrieve created share link".to_string()))?;
 
-    redis_cache
-        .del_pattern(&format!("user:{}:share_links:*", user_id))
-        .await
-        .ok();
-
-    redis_cache
-        .del_pattern(&format!("user:{}:group:*", user_id))
-        .await
-        .ok();
+    redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(ApiResponse::success(share_link_with_group)))
 }
 
-#[tracing::instrument(name = "Update share link", skip(cookies, inner, payload))]
+#[tracing::instrument(name = "Update share link", skip(inner, payload))]
 pub async fn update_share_link(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(share_link_id): Path<String>,
     Json(payload): Json<UpdateShareLinkRequest>,
 ) -> Result<Json<ApiResponse<ShareLinkResponse>>, AppError> {
-    let InnerState { sea_db, redis_cache, .. } = inner;
-
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
     let existing = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(share_link_id.clone()))
@@ -309,8 +257,7 @@ pub async fn update_share_link(
                 ),
         )
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let share_link = match existing {
         Some(sl) => sl,
@@ -336,7 +283,7 @@ pub async fn update_share_link(
         active.expires_at = Set(Some(expires_at));
     }
 
-    active.update(&sea_db).await.map_err(AppError::SeaORM)?;
+    active.update(&sea_db).await?;
 
     let updated_share_link = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(share_link_id.clone()))
@@ -353,41 +300,25 @@ pub async fn update_share_link(
         .column_as(groups::Column::Icon, "group_icon")
         .into_model::<ShareLinkResponse>()
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound("Failed to retrieve updated share link".to_string()))?;
 
-    redis_cache
-        .del_pattern(&format!("user:{}:share_links:*", user_id))
-        .await
-        .ok();
-
-    redis_cache
-        .del_pattern(&format!("user:{}:group:*", user_id))
-        .await
-        .ok();
+    redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(ApiResponse::success(updated_share_link)))
 }
 
-#[tracing::instrument(name = "Delete share link", skip(cookies, inner))]
+#[tracing::instrument(name = "Delete share link", skip(inner))]
 pub async fn delete_share_link(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(share_link_id): Path<String>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
-    let InnerState { sea_db, redis_cache, .. } = inner;
-
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
     let existing = share_links::Entity::find()
         .filter(share_links::Column::Id.eq(share_link_id.clone()))
@@ -403,8 +334,7 @@ pub async fn delete_share_link(
                 ),
         )
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     if existing.is_none() {
         return Err(AppError::Permission(anyhow::anyhow!(
@@ -415,8 +345,7 @@ pub async fn delete_share_link(
     let result = share_links::Entity::delete_many()
         .filter(share_links::Column::Id.eq(share_link_id.clone()))
         .exec(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     if result.rows_affected == 0 {
         return Err(AppError::NotFound(format!(
@@ -425,15 +354,7 @@ pub async fn delete_share_link(
         )));
     }
 
-    redis_cache
-        .del_pattern(&format!("user:{}:share_links:*", user_id))
-        .await
-        .ok();
-
-    redis_cache
-        .del_pattern(&format!("user:{}:group:*", user_id))
-        .await
-        .ok();
+    redis_cache.invalidate_user(&user_id).await;
 
     Ok(Json(ApiResponse::success(format!(
         "Share link {} deleted successfully",
@@ -441,109 +362,44 @@ pub async fn delete_share_link(
     ))))
 }
 
-pub async fn check_group_permission(
-    db: &DatabaseConnection,
-    group_id: &str,
-    user_id: &str,
-) -> Result<GroupPermission, AppError> {
-    let is_owner = groups::Entity::find()
-        .filter(groups::Column::Id.eq(group_id))
-        .filter(groups::Column::UserId.eq(user_id))
-        .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
-        .is_some();
-
-    if is_owner {
-        return Ok(GroupPermission::Owner);
-    }
-
-    let is_admin = group_members::Entity::find()
-        .filter(group_members::Column::GroupId.eq(group_id))
-        .filter(group_members::Column::UserId.eq(user_id))
-        .filter(group_members::Column::Role.is_in(["admin"]))
-        .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
-        .is_some();
-
-    if is_admin {
-        return Ok(GroupPermission::Admin);
-    }
-
-    let is_editor = group_members::Entity::find()
-        .filter(group_members::Column::GroupId.eq(group_id))
-        .filter(group_members::Column::UserId.eq(user_id))
-        .filter(group_members::Column::Role.is_in(["editor"]))
-        .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
-        .is_some();
-
-    if is_editor {
-        return Ok(GroupPermission::Editor);
-    }
-
-    let is_member = group_members::Entity::find()
-        .filter(group_members::Column::GroupId.eq(group_id))
-        .filter(group_members::Column::UserId.eq(user_id))
-        .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
-        .is_some();
-
-    if is_member {
-        return Ok(GroupPermission::Member);
-    }
-
-    Err(AppError::Permission(anyhow::anyhow!(
-        "You do not have permission to access this group"
-    )))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::fixtures;
+    use crate::test_support::{auth_user, fixtures};
 
     #[tokio::test]
-    async fn group_permission_resolves_each_role() {
+    async fn each_link_is_listed_once_however_many_members() {
         let db = crate::test_db!();
         let p = &db.pool;
         let owner = fixtures::user(p, None).await;
-        let admin = fixtures::user(p, None).await;
-        let editor = fixtures::user(p, None).await;
-        let viewer = fixtures::user(p, None).await;
         let group = fixtures::group(p, &owner).await;
-        fixtures::member(p, &group, &admin, "admin").await;
-        fixtures::member(p, &group, &editor, "editor").await;
-        fixtures::member(p, &group, &viewer, "viewer").await;
+        for _ in 0..3 {
+            let m = fixtures::user(p, None).await;
+            fixtures::member(p, &group, &m, "viewer").await;
+        }
+        sqlx::query(
+            "INSERT INTO share_links (id, group_id, link_code, link_type) VALUES ($1, $2, $3, 'view')",
+        )
+        .bind(fixtures::new_id())
+        .bind(&group)
+        .bind(fixtures::new_id())
+        .execute(p)
+        .await
+        .unwrap();
+        let email = fixtures::email_of(p, &owner).await;
 
-        let perm = |u: String| {
-            let sea = db.sea.clone();
-            let group = group.clone();
-            async move { check_group_permission(&sea, &group, &u).await }
-        };
-        assert!(matches!(perm(owner).await, Ok(GroupPermission::Owner)));
-        assert!(matches!(perm(admin).await, Ok(GroupPermission::Admin)));
-        assert!(matches!(perm(editor).await, Ok(GroupPermission::Editor)));
-        assert!(matches!(perm(viewer).await, Ok(GroupPermission::Member)));
-    }
-
-    #[tokio::test]
-    async fn strangers_and_unknown_groups_are_denied() {
-        let db = crate::test_db!();
-        let owner = fixtures::user(&db.pool, None).await;
-        let stranger = fixtures::user(&db.pool, None).await;
-        let group = fixtures::group(&db.pool, &owner).await;
-
-        assert!(matches!(
-            check_group_permission(&db.sea, &group, &stranger).await,
-            Err(AppError::Permission(_))
-        ));
-        assert!(matches!(
-            check_group_permission(&db.sea, "no-such-group", &owner).await,
-            Err(AppError::Permission(_))
-        ));
+        let Json(res) = list_share_links(
+            auth_user(&email, &owner),
+            State(db.inner_state()),
+            Query(ListShareLinksParams {
+                page: None,
+                limit: None,
+                search: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.data.len(), 1);
+        assert_eq!(res.pagination.total, 1);
     }
 }

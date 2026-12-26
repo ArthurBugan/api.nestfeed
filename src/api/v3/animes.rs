@@ -1,17 +1,16 @@
+use crate::api::common::middleware::AuthUser;
 use anyhow::Result;
 use axum::{
     extract::{Path, Query, State},
     Json,
 };
 use sea_orm::{
-    ColumnTrait, EntityTrait, JoinType, Order,
-    QueryFilter, QueryOrder, QuerySelect, RelationTrait, sea_query::Expr,
+    sea_query::Expr, ColumnTrait, EntityTrait, JoinType, Order, QueryFilter, QueryOrder,
+    QuerySelect, RelationTrait,
 };
-use tower_cookies::Cookies;
 
 use crate::{
     api::{
-        v1::user::get_user_id_from_token,
         v2::animes::{
             AnimePaginationParams, PaginatedAnimesResponse, PaginationInfo, UnifiedAnime,
         },
@@ -21,9 +20,9 @@ use crate::{
     InnerState,
 };
 
-#[tracing::instrument(name = "Get all animes", skip(cookies, inner))]
+#[tracing::instrument(name = "Get all animes", skip(inner))]
 pub async fn all_animes_v3(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<AnimePaginationParams>,
 ) -> Result<Json<PaginatedAnimesResponse>, AppError> {
@@ -33,28 +32,21 @@ pub async fn all_animes_v3(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-
     let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(25).max(1).min(100);
+    let limit = params.limit.unwrap_or(25).clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let cache_key = format!(
-        "user:{}:animes:{}:{}:{}",
-        user_id,
-        page,
-        limit,
-        params.search.clone().unwrap_or_default()
-    );
+    let cache_key = redis_cache
+        .user_key(
+            &user_id,
+            &format!(
+                "animes:{}:{}:{}",
+                page,
+                limit,
+                params.search.clone().unwrap_or_default()
+            ),
+        )
+        .await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedAnimesResponse>(&cache_key)
@@ -64,7 +56,11 @@ pub async fn all_animes_v3(
     }
 
     let search_pattern = params.search.as_ref().and_then(|s| {
-        if s.trim().is_empty() { None } else { Some(format!("%{}%", s.trim())) }
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(format!("%{}%", s.trim()))
+        }
     });
 
     let user_animes: Vec<UnifiedAnime> = {
@@ -77,7 +73,10 @@ pub async fn all_animes_v3(
             .column(channels::Column::UserId)
             .column(channels::Column::GroupId)
             .column(channels::Column::Name)
-            .expr_as(Expr::cust("COALESCE(channels.channel_id, '')"), "channel_id")
+            .expr_as(
+                Expr::cust("COALESCE(channels.channel_id, '')"),
+                "channel_id",
+            )
             .column(channels::Column::Thumbnail)
             .column(channels::Column::CreatedAt)
             .column(channels::Column::UpdatedAt)
@@ -93,10 +92,7 @@ pub async fn all_animes_v3(
             q = q.filter(channels::Column::Name.ilike(pattern));
         }
 
-        q.into_model::<UnifiedAnime>()
-            .all(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
+        q.into_model::<UnifiedAnime>().all(&sea_db).await?
     };
 
     let crunchy_animes: Vec<UnifiedAnime> = {
@@ -128,10 +124,7 @@ pub async fn all_animes_v3(
             q = q.filter(crunchyroll_channels::Column::Title.ilike(pattern));
         }
 
-        q.into_model::<UnifiedAnime>()
-            .all(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
+        q.into_model::<UnifiedAnime>().all(&sea_db).await?
     };
 
     let mut combined = Vec::with_capacity(user_animes.len() + crunchy_animes.len());
@@ -153,7 +146,11 @@ pub async fn all_animes_v3(
     let total_count = combined.len() as i64;
     let start = offset as usize;
     let end = (start + limit as usize).min(combined.len());
-    let page_data = if start < combined.len() { combined[start..end].to_vec() } else { Vec::new() };
+    let page_data = if start < combined.len() {
+        combined[start..end].to_vec()
+    } else {
+        Vec::new()
+    };
 
     let total_pages = ((total_count as f64) / (limit as f64)).ceil() as i32;
 
@@ -187,9 +184,9 @@ pub struct AnimeDetailResponse {
     pub launch_year: Option<i32>,
 }
 
-#[tracing::instrument(name = "Get anime by ID", skip(cookies, inner))]
+#[tracing::instrument(name = "Get anime by ID", skip(inner))]
 pub async fn get_anime_v3(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(id): Path<String>,
 ) -> Result<Json<AnimeDetailResponse>, AppError> {
@@ -199,18 +196,9 @@ pub async fn get_anime_v3(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-
-    let cache_key = format!("user:{}:anime:{}", user_id, id);
+    let cache_key = redis_cache
+        .user_key(&user_id, &format!("anime:{}", id))
+        .await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<AnimeDetailResponse>(&cache_key)
@@ -237,8 +225,7 @@ pub async fn get_anime_v3(
         .expr_as(Expr::cust("NULL"), "launch_year")
         .into_model::<AnimeDetailResponse>()
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
     {
         let response = AnimeDetailResponse {
             id: anime.id.clone(),
@@ -249,8 +236,8 @@ pub async fn get_anime_v3(
             url: anime.url.clone(),
             group_name: anime.group_name.clone(),
             group_icon: anime.group_icon.clone(),
-            average_rating: anime.average_rating.clone(),
-            launch_year: anime.launch_year.clone(),
+            average_rating: anime.average_rating,
+            launch_year: anime.launch_year,
         };
 
         let _ = redis_cache.set_json(&cache_key, &response, 300).await;
@@ -263,17 +250,22 @@ pub async fn get_anime_v3(
         .column(crunchyroll_channels::Column::Id)
         .column_as(crunchyroll_channels::Column::Title, "name")
         .expr_as(Expr::cust("'anime'"), "content_type")
-        .expr_as(Expr::cust("COALESCE(crunchyroll_channels.channel_id, '')"), "channel_id")
+        .expr_as(
+            Expr::cust("COALESCE(crunchyroll_channels.channel_id, '')"),
+            "channel_id",
+        )
         .column_as(crunchyroll_channels::Column::PosterImageUrl, "thumbnail")
         .column_as(crunchyroll_channels::Column::Id, "url")
         .expr_as(Expr::cust("NULL"), "group_name")
         .expr_as(Expr::cust("NULL"), "group_icon")
-        .column_as(crunchyroll_channels::Column::AverageRating, "average_rating")
+        .column_as(
+            crunchyroll_channels::Column::AverageRating,
+            "average_rating",
+        )
         .column(crunchyroll_channels::Column::LaunchYear)
         .into_model::<AnimeDetailResponse>()
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
     {
         let response = AnimeDetailResponse {
             id: anime.id.clone(),
@@ -284,13 +276,16 @@ pub async fn get_anime_v3(
             url: anime.url.clone(),
             group_name: anime.group_name.clone(),
             group_icon: anime.group_icon.clone(),
-            average_rating: anime.average_rating.clone(),
-            launch_year: anime.launch_year.clone(),
+            average_rating: anime.average_rating,
+            launch_year: anime.launch_year,
         };
 
         let _ = redis_cache.set_json(&cache_key, &response, 300).await;
         return Ok(Json(response));
     }
 
-    Err(AppError::NotFound(format!("Anime with id {} not found", id)))
+    Err(AppError::NotFound(format!(
+        "Anime with id {} not found",
+        id
+    )))
 }

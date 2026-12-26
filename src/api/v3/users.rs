@@ -1,18 +1,15 @@
+use crate::api::common::middleware::AuthUser;
 use anyhow::Result;
 use axum::{extract::State, Json};
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
 use sea_orm::{ColumnTrait, EntityTrait, FromQueryResult, QueryFilter};
 use serde::{Deserialize, Serialize};
-use tower_cookies::Cookies;
 
 use crate::{
     api::{
         common::ApiResponse,
-        v1::user::get_user_id_from_token,
-        v3::entities::{
-            groups, subscription_plans, subscription_plans_users, users, youtube_channels,
-        },
+        v3::entities::{subscription_plans, subscription_plans_users, users},
     },
     errors::AppError,
     InnerState,
@@ -44,30 +41,17 @@ pub struct User {
     pub youtube_synced: bool,
 }
 
-#[tracing::instrument(name = "Get current user data", skip(cookies, inner))]
+#[tracing::instrument(name = "Get current user data", skip(inner))]
 pub async fn me(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
 ) -> Result<Json<ApiResponse<User>>, AppError> {
     let db = &inner.sea_db;
 
-    // 1. Auth token
-    let auth_token = cookies
-        .get("auth-token")
-        .and_then(|cookie| Some(cookie.value().to_string()))
-        .ok_or_else(|| {
-            tracing::warn!("No auth token found in cookies");
-            AppError::Authentication(anyhow::anyhow!("No authentication token"))
-        })?;
-
-    let user_id = get_user_id_from_token(auth_token.to_string()).await?;
-
-    // 2. Load user + subscription plans in ONE query
     let user = match users::Entity::find()
         .filter(users::Column::Id.eq(user_id.clone()))
         .one(db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
     {
         Some(u) => u,
         None => {
@@ -77,51 +61,36 @@ pub async fn me(
         }
     };
 
-    // 3. Count groups for user
-    let group_count =
-        sqlx::query_scalar::<_, i32>("SELECT COUNT(*) FROM groups WHERE user_id = $1")
-            .bind(&user_id)
-            .fetch_one(&inner.db)
-            .await
-            .unwrap_or(0);
-
-    let channels_count =
-        sqlx::query_scalar::<_, i32>("SELECT COUNT(*) FROM channels WHERE user_id = $1")
-            .bind(&user_id)
-            .fetch_one(&inner.db)
-            .await
-            .unwrap_or(0);
-
-    // YouTube sync: a Google session row (created by Google sign-in) is what
-    // lets the backend resolve playlists with the user's own authorization.
-    let youtube_synced = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM sessions WHERE user_id = $1 AND provider = 'google'",
+    // COUNT(*) is a BIGINT: decoding it as i32 failed, and the error was
+    // swallowed into zeros.
+    let (group_count, channels_count, youtube_synced): (i64, i64, bool) = sqlx::query_as(
+        r#"SELECT
+               (SELECT COUNT(*) FROM groups WHERE user_id = $1),
+               (SELECT COUNT(*) FROM channels WHERE user_id = $1),
+               -- A Google session lets the backend resolve playlists with the
+               -- user's own authorization.
+               EXISTS(SELECT 1 FROM sessions WHERE user_id = $1 AND provider = 'google')"#,
     )
     .bind(&user_id)
     .fetch_one(&inner.db)
-    .await
-    .unwrap_or(0)
-        > 0;
+    .await?;
+    let group_count = i32::try_from(group_count).unwrap_or(i32::MAX);
+    let channels_count = i32::try_from(channels_count).unwrap_or(i32::MAX);
 
     let subscription_plans_users = subscription_plans_users::Entity::find()
         .filter(subscription_plans_users::Column::UserId.eq(user_id))
         .find_also_related(subscription_plans::Entity)
         .all(db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
-    let current = subscription_plans_users.into_iter().find(|(sub_user, _)| {
-        sub_user
-            .ended_at
-            .map_or(true, |end_date| end_date > Utc::now().fixed_offset())
-    });
+    // The latest active subscription, as the plan limits use.
+    let now = Utc::now().fixed_offset();
+    let current = subscription_plans_users
+        .into_iter()
+        .filter(|(sub_user, _)| sub_user.ended_at.is_none_or(|end| end > now))
+        .max_by_key(|(sub_user, _)| sub_user.started_at);
 
     if let Some((active_subscription, Some(plan))) = current {
-        println!(
-            "Current plan: {:?}, active subscription: {:?}",
-            plan, active_subscription
-        );
-
         return Ok(Json(ApiResponse::success(User {
             id: user.id,
             email: user.email,
@@ -151,4 +120,31 @@ pub async fn me(
     Ok(Json(ApiResponse::error(
         "No active subscription".to_string(),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{auth_user, fixtures};
+
+    #[tokio::test]
+    async fn me_reports_real_usage_counts() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let user = fixtures::user(p, None).await;
+        fixtures::subscribe(p, &user, "free", None).await;
+        let g1 = fixtures::group(p, &user).await;
+        let g2 = fixtures::group(p, &user).await;
+        for g in [&g1, &g1, &g2] {
+            fixtures::channel(p, &user, g).await;
+        }
+        let email = fixtures::email_of(p, &user).await;
+
+        let Json(res) = me(auth_user(&email, &user), State(db.inner_state()))
+            .await
+            .unwrap();
+        let me = res.data.expect("active plan");
+        assert_eq!((me.group_count, me.channel_count), (2, 3));
+        assert_eq!(me.can_add_group, 2 < me.max_groups);
+    }
 }

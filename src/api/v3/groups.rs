@@ -1,3 +1,7 @@
+use crate::api::common::group_copy::copy_group_tree;
+use crate::api::common::middleware::AuthUser;
+use crate::api::common::page_window;
+use crate::api::common::permissions::{require_group_role, GroupRole};
 use anyhow::Result;
 use axum::{
     extract::{Path, Query, State},
@@ -5,20 +9,17 @@ use axum::{
 };
 use chrono::{NaiveDateTime, Utc};
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, EntityTrait, FromQueryResult, JoinType, Order,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, EntityTrait, FromQueryResult,
+    JoinType, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::collections::HashMap;
-use tower_cookies::Cookies;
 use uuid::Uuid;
 
 use crate::{
     api::{
         common::{ApiResponse, PaginatedResponse, PaginationInfo, PaginationParams},
         v1::auth::renew_token,
-        v1::user::{get_email_from_token, get_user_id_from_token},
         v2::channels::ChannelWithGroup,
         v2::groups::Group,
         v3::entities::{channels, group_members, groups, videos},
@@ -45,9 +46,9 @@ struct GroupWithCountRow {
     pub channel_count: Option<i64>,
 }
 
-#[tracing::instrument(name = "Get all groups v3 (Optimized)", skip(cookies, inner))]
+#[tracing::instrument(name = "Get all groups v3 (Optimized)", skip(inner))]
 pub async fn all_groups_v3(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<PaginationParams>,
 ) -> Result<Json<PaginatedResponse<Group>>, AppError> {
@@ -57,28 +58,19 @@ pub async fn all_groups_v3(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
+    let (page, limit, offset) = page_window(params.page, params.limit, 10, 100);
 
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(10).max(1).min(100);
-    let offset = (page - 1) * limit;
-
-    let cache_key = format!(
-        "user:{}:groups:{}:{}:{}",
-        user_id,
-        page,
-        limit,
-        params.search.clone().unwrap_or_default()
-    );
+    let cache_key = redis_cache
+        .user_key(
+            &user_id,
+            &format!(
+                "groups:{}:{}:{}",
+                page,
+                limit,
+                params.search.clone().unwrap_or_default()
+            ),
+        )
+        .await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedResponse<Group>>(&cache_key)
@@ -91,7 +83,6 @@ pub async fn all_groups_v3(
         .add(groups::Column::UserId.eq(user_id.clone()))
         .add(group_members::Column::UserId.eq(user_id.clone()));
 
-    // Count query remains the same
     let mut count_q = groups::Entity::find()
         .join(JoinType::LeftJoin, groups::Relation::GroupMembers.def())
         .filter(base_access.clone());
@@ -112,21 +103,15 @@ pub async fn all_groups_v3(
         .column(groups::Column::Id)
         .distinct()
         .count(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let total_result = total_result_u64.try_into().unwrap();
-    let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
-    let has_next = page < total_pages;
-    let has_prev = page > 1;
-    
-    let order_expr = Expr::cust(
+
+    let _order_expr = Expr::cust(
         "CASE WHEN groups.display_order = 0 OR groups.display_order IS NULL THEN 100 ELSE 0 END",
     );
 
-    let order_expr = Expr::cust(
-        "COALESCE(NULLIF(groups.display_order, 0), 999999)",
-    );
+    let _order_expr = Expr::cust("COALESCE(NULLIF(groups.display_order, 0), 999999)");
 
     // Single query with subquery for channel counts
     let mut data_q = groups::Entity::find()
@@ -171,11 +156,10 @@ pub async fn all_groups_v3(
         }
     }
 
-let rows: Vec<GroupWithCountRow> = data_q
+    let rows: Vec<GroupWithCountRow> = data_q
         .into_model::<GroupWithCountRow>()
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let out: Vec<Group> = rows
         .into_iter()
@@ -199,14 +183,7 @@ let rows: Vec<GroupWithCountRow> = data_q
 
     let response = PaginatedResponse {
         data: out,
-        pagination: PaginationInfo {
-            page,
-            limit,
-            total: total_result,
-            total_pages,
-            has_next,
-            has_prev,
-        },
+        pagination: PaginationInfo::new(page, limit, total_result),
     };
 
     let _ = redis_cache.set_json(&cache_key, &response, 300).await;
@@ -226,95 +203,49 @@ pub struct CreateChannelRequest {
 }
 
 /// Create a new channel in a group
-#[tracing::instrument(name = "Create channel in group v3", skip(cookies, inner, payload))]
+#[tracing::instrument(name = "Create channel in group v3", skip(inner, payload))]
 pub async fn create_channel_in_group(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
     Json(payload): Json<CreateChannelRequest>,
 ) -> Result<Json<ApiResponse<ChannelWithGroup>>, AppError> {
-    let InnerState { sea_db, db, .. } = inner;
-
-    // Authenticate user
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
     // Check if channel_id is provided - look up existing channel via GET /api/v2/channels/{id} logic
     let target_group_id = if let Some(channel_id) = payload.channel_id {
-        tracing::info!("Looking up existing channel {} to get group data", channel_id);
-        
         // Replicate GET /api/v2/channels/{id} logic using SeaORM
         let existing_channel = channels::Entity::find()
             .filter(channels::Column::Id.eq(&channel_id))
             .filter(channels::Column::UserId.eq(&user_id))
             .one(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?;
-        
-        if let Some(channel) = existing_channel {
-            if let existing_group_id = channel.group_id {
-                tracing::info!(
-                    "Channel {} is already in group {}. Using that group.",
-                    channel_id,
-                    existing_group_id
-                );
-                existing_group_id
-            } else {
-                tracing::info!(
-                    "Channel {} exists but has no group. Using provided group_id {}.",
-                    channel_id,
-                    group_id
-                );
-                group_id
-            }
-        } else {
-            tracing::warn!("Channel {} not found. Using provided group_id.", channel_id);
-            group_id
-        }
+            .await?;
+
+        // A channel that already exists stays in its current group.
+        existing_channel.map(|c| c.group_id).unwrap_or(group_id)
     } else {
         group_id
     };
 
-    // Verify user has access to the target group
-    let group = groups::Entity::find()
-        .filter(groups::Column::Id.eq(&target_group_id))
-        .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
-        .ok_or_else(|| AppError::NotFound(format!("Group {} not found", target_group_id)))?;
+    require_group_role(
+        sea_db.get_postgres_connection_pool(),
+        &target_group_id,
+        &user_id,
+        GroupRole::Editor,
+    )
+    .await?;
 
-    // Check if user is the owner or a member of the group
-    let has_access = group.user_id == user_id || {
-        group_members::Entity::find()
-            .filter(group_members::Column::GroupId.eq(&target_group_id))
-            .filter(group_members::Column::UserId.eq(&user_id))
-            .one(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
-            .is_some()
-    };
-
-    if !has_access {
-        return Err(AppError::Permission(anyhow::anyhow!(
-            "You don't have permission to add channels to this group"
-        )));
-    }
-
-    // Generate unique channel ID from user_id and url
     let channel_id = format!("{}/{}", user_id, payload.url.clone().unwrap_or_default());
     let now = Utc::now().fixed_offset();
-    
-    let content_type = payload.content_type.unwrap_or_else(|| "youtube".to_string());
 
-    // Create the channel
+    let content_type = payload
+        .content_type
+        .unwrap_or_else(|| "youtube".to_string());
+
     let new_channel = channels::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
         group_id: Set(target_group_id.clone()),
@@ -329,9 +260,9 @@ pub async fn create_channel_in_group(
         content_type: Set(Some(content_type)),
     };
 
-    let channel = new_channel.insert(&sea_db).await.map_err(AppError::SeaORM)?;
+    let channel = new_channel.insert(&sea_db).await?;
+    redis_cache.invalidate_user(&user_id).await;
 
-    // Fetch the created channel with group info
     let channel_with_group = channels::Entity::find()
         .filter(channels::Column::Id.eq(&channel.id))
         .join(JoinType::LeftJoin, channels::Relation::Groups.def())
@@ -350,8 +281,7 @@ pub async fn create_channel_in_group(
         .column_as(groups::Column::Icon, "group_icon")
         .into_model::<ChannelWithGroup>()
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound("Channel not found after creation".to_string()))?;
 
     tracing::info!(
@@ -402,11 +332,6 @@ impl From<videos::Model> for VideoResponse {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ChannelFilterParams {
-    pub channel_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoQueryParams {
     pub page: Option<u32>,
@@ -415,61 +340,27 @@ pub struct VideoQueryParams {
 }
 
 /// Get latest videos from channels in a group with pagination
-#[tracing::instrument(name = "Get group videos", skip(cookies, inner))]
+#[tracing::instrument(name = "Get group videos", skip(inner))]
 pub async fn get_group_videos(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
     Query(params): Query<VideoQueryParams>,
 ) -> Result<Json<PaginatedResponse<VideoResponse>>, AppError> {
     let InnerState { sea_db, .. } = inner;
 
-    // Authenticate user
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
+    require_group_role(
+        sea_db.get_postgres_connection_pool(),
+        &group_id,
+        &user_id,
+        GroupRole::Member,
+    )
+    .await?;
 
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
+    let (page, limit, offset) = page_window(params.page, params.limit, 20, 50);
 
-    let user_id = get_user_id_from_token(auth_token).await?;
-
-    // Verify user has access to this group
-    let group = groups::Entity::find()
-        .filter(groups::Column::Id.eq(&group_id))
-        .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
-        .ok_or_else(|| AppError::NotFound(format!("Group {} not found", group_id)))?;
-
-    // Check if user is the owner or a member of the group
-    let has_access = group.user_id == user_id || {
-        group_members::Entity::find()
-            .filter(group_members::Column::GroupId.eq(&group_id))
-            .filter(group_members::Column::UserId.eq(&user_id))
-            .one(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
-            .is_some()
-    };
-
-    if !has_access {
-        return Err(AppError::Permission(anyhow::anyhow!(
-            "You don't have permission to view videos in this group"
-        )));
-    }
-
-    // Set pagination parameters
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(20).max(1).min(50);
-    let offset = (page - 1) * limit;
-
-    // Build base query with optional channel filter
     let channel_id = params.channel_id;
 
-    // Count total videos for pagination
     let mut count_query = videos::Entity::find()
         .filter(videos::Column::GroupId.eq(&group_id))
         .filter(videos::Column::UserId.eq(&user_id));
@@ -478,17 +369,10 @@ pub async fn get_group_videos(
         count_query = count_query.filter(videos::Column::ChannelId.eq(ch_id));
     }
 
-    let total_count = count_query
-        .count(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+    let total_count = count_query.count(&sea_db).await?;
 
     let total_result: i64 = total_count.try_into().unwrap_or(0);
-    let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
-    let has_next = page < total_pages;
-    let has_prev = page > 1;
 
-    // Fetch videos from all channels in the group
     let mut videos_query = videos::Entity::find()
         .filter(videos::Column::GroupId.eq(&group_id))
         .filter(videos::Column::UserId.eq(&user_id));
@@ -502,60 +386,31 @@ pub async fn get_group_videos(
         .limit(limit as u64)
         .offset(offset as u64)
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     let video_responses: Vec<VideoResponse> = videos.into_iter().map(|v| v.into()).collect();
 
-    tracing::info!(
-        "Retrieved {} videos for group {} (user {}) - page {} of {}",
-        video_responses.len(),
-        group_id,
-        user_id,
-        page,
-        total_pages
-    );
-
     let response = PaginatedResponse {
         data: video_responses,
-        pagination: PaginationInfo {
-            page,
-            limit,
-            total: total_result,
-            total_pages,
-            has_next,
-            has_prev,
-        },
+        pagination: PaginationInfo::new(page, limit, total_result),
     };
 
     Ok(Json(response))
 }
 
 /// Delete all videos from a group
-#[tracing::instrument(name = "Delete group videos", skip(cookies, inner))]
+#[tracing::instrument(name = "Delete group videos", skip(inner))]
 pub async fn delete_group_videos(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
     let InnerState { sea_db, .. } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-
     let group = groups::Entity::find()
         .filter(groups::Column::Id.eq(&group_id))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound(format!("Group {} not found", group_id)))?;
 
     if group.user_id != user_id {
@@ -568,68 +423,37 @@ pub async fn delete_group_videos(
         .filter(videos::Column::GroupId.eq(&group_id))
         .filter(videos::Column::UserId.eq(&user_id))
         .exec(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
-    let deleted_count = delete_result;
+    let _deleted_count = delete_result;
 
-    tracing::info!(
-        "Deleted videos for group {} by user {}",
-        group_id,
-        user_id
-    );
-
-    Ok(Json(ApiResponse::success("Videos deleted successfully".to_string())))
+    Ok(Json(ApiResponse::success(
+        "Videos deleted successfully".to_string(),
+    )))
 }
 
 /// Sync videos from YouTube for all channels in a group
-#[tracing::instrument(name = "Sync group videos from YouTube", skip(cookies, inner))]
+#[tracing::instrument(name = "Sync group videos from YouTube", skip(inner))]
 pub async fn sync_group_videos(
-    cookies: Cookies,
+    AuthUser { user_id, email }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<ApiResponse<String>>, AppError> {
-    let InnerState { sea_db, db, http_client, .. } = inner;
+    let InnerState {
+        sea_db,
+        db,
+        http_client,
+        ..
+    } = inner;
 
-    // Authenticate user
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
+    require_group_role(
+        sea_db.get_postgres_connection_pool(),
+        &group_id,
+        &user_id,
+        GroupRole::Member,
+    )
+    .await?;
 
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token.clone()).await?;
-    let email = get_email_from_token(auth_token).await?;
-
-    // Verify user has access to this group
-    let group = groups::Entity::find()
-        .filter(groups::Column::Id.eq(&group_id))
-        .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
-        .ok_or_else(|| AppError::NotFound(format!("Group {} not found", group_id)))?;
-
-    // Check if user is the owner or a member of the group
-    let has_access = group.user_id == user_id || {
-        group_members::Entity::find()
-            .filter(group_members::Column::GroupId.eq(&group_id))
-            .filter(group_members::Column::UserId.eq(&user_id))
-            .one(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
-            .is_some()
-    };
-
-    if !has_access {
-        return Err(AppError::Permission(anyhow::anyhow!(
-            "You don't have permission to sync videos in this group"
-        )));
-    }
-
-    // Get user's Google session token
     let session = sqlx::query(
         "SELECT * FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) and provider = 'google'",
     )
@@ -644,17 +468,16 @@ pub async fn sync_group_videos(
     let expires_at: chrono::DateTime<chrono::Utc> = session.get("expires_at");
     let mut session_id: String = session.get("session_id");
 
-    // Check if token is expired and renew if necessary
     if expires_at < chrono::Utc::now() {
-        tracing::info!("Google session expired for user {}, renewing token...", email);
-        
-        // Get the OAuth client from state
+        tracing::info!(
+            "Google session expired for user {}, renewing token...",
+            email
+        );
+
         let oauth_client = inner.oauth_clients.google.clone();
-        
+
         match renew_token(db.clone(), oauth_client, email.clone()).await {
             Ok(_) => {
-                tracing::info!("Token renewed successfully for user {}", email);
-                
                 // Re-fetch the session to get the new token
                 let refreshed_session = sqlx::query(
                     "SELECT * FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) and provider = 'google'",
@@ -666,7 +489,7 @@ pub async fn sync_group_videos(
                     tracing::error!("Failed to fetch refreshed session for user {}: {:?}", email, e);
                     AppError::Authentication(anyhow::anyhow!("Failed to retrieve refreshed Google session"))
                 })?;
-                
+
                 session_id = refreshed_session.get("session_id");
             }
             Err(e) => {
@@ -678,20 +501,16 @@ pub async fn sync_group_videos(
         }
     }
 
-    // Get all channels in the group with YouTube content type
     let channels_in_group: Vec<channels::Model> = channels::Entity::find()
         .filter(channels::Column::GroupId.eq(&group_id))
         .filter(channels::Column::UserId.eq(&user_id))
         .filter(channels::Column::ContentType.eq("youtube"))
         .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
-
-    tracing::info!("Found {} YouTube channels in group {}", channels_in_group.len(), group_id);
+        .await?;
 
     if channels_in_group.is_empty() {
         return Ok(Json(ApiResponse::success(
-            "No YouTube channels found in this group".to_string()
+            "No YouTube channels found in this group".to_string(),
         )));
     }
 
@@ -708,23 +527,21 @@ pub async fn sync_group_videos(
 
     if channel_ids.is_empty() {
         return Ok(Json(ApiResponse::success(
-            "No valid YouTube channel IDs found in this group".to_string()
+            "No valid YouTube channel IDs found in this group".to_string(),
         )));
     }
 
-    tracing::info!("Extracted {} YouTube channel IDs: {:?}", channel_ids.len(), channel_ids);
-
     // Trigger video sync
     let sync_service = VideoSyncService::new(sea_db, http_client);
-    
-    match sync_service.sync_group_videos(&user_id, &group_id, &session_id, channel_ids).await {
-        Ok(count) => {
-            tracing::info!("Successfully synced {} videos for group {}", count, group_id);
-            Ok(Json(ApiResponse::success(format!(
-                "Successfully synced {} videos",
-                count
-            ))))
-        }
+
+    match sync_service
+        .sync_group_videos(&user_id, &group_id, &session_id, channel_ids)
+        .await
+    {
+        Ok(count) => Ok(Json(ApiResponse::success(format!(
+            "Successfully synced {} videos",
+            count
+        )))),
         Err(e) => {
             tracing::error!("Failed to sync videos for group {}: {:?}", group_id, e);
             Err(e)
@@ -732,35 +549,23 @@ pub async fn sync_group_videos(
     }
 }
 
-#[tracing::instrument(name = "Get groups with groupshelf enabled", skip(cookies, inner))]
+#[tracing::instrument(name = "Get groups with groupshelf enabled", skip(inner))]
 pub async fn get_groupshelf_groups(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Query(params): Query<PaginationParams>,
 ) -> Result<Json<PaginatedResponse<Group>>, AppError> {
-    let InnerState { sea_db, redis_cache, .. } = inner;
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
+    let (page, limit, offset) = page_window(params.page, params.limit, 10, 100);
 
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(10).max(1).min(100);
-    let offset = (page - 1) * limit;
-
-    let cache_key = format!(
-        "user:{}:groupshelf:{}:{}",
-        user_id,
-        page,
-        limit,
-    );
+    let cache_key = redis_cache
+        .user_key(&user_id, &format!("groupshelf:{}:{}", page, limit))
+        .await;
 
     if let Ok(Some(cached)) = redis_cache
         .get_json::<PaginatedResponse<Group>>(&cache_key)
@@ -769,18 +574,11 @@ pub async fn get_groupshelf_groups(
         return Ok(Json(cached));
     }
 
-    let count_q = groups::Entity::find()
-        .filter(groups::Column::EnableGroupshelf.eq(true));
+    let count_q = groups::Entity::find().filter(groups::Column::EnableGroupshelf.eq(true));
 
-    let total_result_u64 = count_q
-        .count(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+    let total_result_u64 = count_q.count(&sea_db).await?;
 
     let total_result = total_result_u64.try_into().unwrap();
-    let total_pages = ((total_result as f64) / (limit as f64)).ceil() as u32;
-    let has_next = page < total_pages;
-    let has_prev = page > 1;
 
     let data_q = groups::Entity::find()
         .filter(groups::Column::EnableGroupshelf.eq(true))
@@ -788,10 +586,7 @@ pub async fn get_groupshelf_groups(
         .limit(limit as u64)
         .offset(offset as u64);
 
-    let rows = data_q
-        .all(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+    let rows = data_q.all(&sea_db).await?;
 
     let group_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
 
@@ -814,8 +609,7 @@ pub async fn get_groupshelf_groups(
             .column_as(groups::Column::Icon, "group_icon")
             .into_model::<ChannelWithGroup>()
             .all(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?
+            .await?
     } else {
         Vec::new()
     };
@@ -833,7 +627,10 @@ pub async fn get_groupshelf_groups(
         .into_iter()
         .map(|row| {
             let row_id = row.id.clone();
-            let channel_count = channels_by_group.get(&row_id).map(|c| c.len() as i64).unwrap_or(0);
+            let channel_count = channels_by_group
+                .get(&row_id)
+                .map(|c| c.len() as i64)
+                .unwrap_or(0);
             Group {
                 id: Some(row.id),
                 created_at: row.created_at,
@@ -855,14 +652,7 @@ pub async fn get_groupshelf_groups(
 
     let response = PaginatedResponse {
         data: out,
-        pagination: PaginationInfo {
-            page,
-            limit,
-            total: total_result,
-            total_pages,
-            has_next,
-            has_prev,
-        },
+        pagination: PaginationInfo::new(page, limit, total_result),
     };
 
     let _ = redis_cache.set_json(&cache_key, &response, 300).await;
@@ -870,179 +660,54 @@ pub async fn get_groupshelf_groups(
     Ok(Json(response))
 }
 
-#[tracing::instrument(name = "Copy groupshelf group to user", skip(cookies, inner))]
+#[tracing::instrument(name = "Copy groupshelf group to user", skip(inner))]
 pub async fn copy_groupshelf_group(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<ApiResponse<Group>>, AppError> {
-    let InnerState { sea_db, redis_cache, .. } = inner;
-
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
+    let InnerState {
+        sea_db,
+        redis_cache,
+        ..
+    } = inner;
 
     let source_group = groups::Entity::find()
         .filter(groups::Column::Id.eq(&group_id))
         .filter(groups::Column::EnableGroupshelf.eq(true))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
-        .ok_or_else(|| AppError::NotFound("Group not found or groupshelf not enabled".to_string()))?;
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound("Group not found or groupshelf not enabled".to_string())
+        })?;
 
     let existing_group = groups::Entity::find()
         .filter(groups::Column::UserId.eq(&user_id))
         .filter(groups::Column::Name.eq(&source_group.name))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
+        .await?;
 
     if existing_group.is_some() {
-        return Err(AppError::BadRequest("You already own a group with this name".to_string()));
+        return Err(AppError::BadRequest(
+            "You already own a group with this name".to_string(),
+        ));
     }
 
-    let now = Utc::now().fixed_offset();
-    let naive_now = now.naive_utc();
-
-    async fn copy_group_with_children(
-        sea_db: &sea_orm::DatabaseConnection,
-        source_group: &groups::Model,
-        user_id: &str,
-        now: chrono::NaiveDateTime,
-        parent_id_map: &mut std::collections::HashMap<String, String>,
-    ) -> Result<String, AppError> {
-        let new_group_id = Uuid::new_v4().to_string();
-
-        let new_group = groups::ActiveModel {
-            id: Set(new_group_id.clone()),
-            name: Set(source_group.name.clone()),
-            icon: Set(source_group.icon.clone()),
-            user_id: Set(user_id.to_string()),
-            description: Set(source_group.description.clone()),
-            category: Set(source_group.category.clone()),
-            parent_id: Set(source_group.parent_id.clone()),
-            nesting_level: Set(source_group.nesting_level),
-            display_order: Set(source_group.display_order),
-            enable_groupshelf: Set(Some(false)),
-            created_at: Set(Some(now)),
-            updated_at: Set(Some(now)),
-        };
-
-        let _created_group = new_group.insert(sea_db).await.map_err(AppError::SeaORM)?;
-
-        let channels = channels::Entity::find()
-            .filter(channels::Column::GroupId.eq(&source_group.id))
-            .all(sea_db)
-            .await
-            .map_err(AppError::SeaORM)?;
-
-        for channel in channels {
-            let new_channel_id = Uuid::new_v4().to_string();
-            let new_channel = channels::ActiveModel {
-                id: Set(new_channel_id),
-                group_id: Set(new_group_id.clone()),
-                user_id: Set(user_id.to_string()),
-                name: Set(channel.name),
-                thumbnail: Set(channel.thumbnail),
-                channel_id: Set(channel.channel_id),
-                content_type: Set(channel.content_type),
-                url: Set(channel.url),
-                new_content: Set(channel.new_content),
-                created_at: Set(Some(now)),
-                updated_at: Set(Some(now)),
-            };
-            new_channel.insert(sea_db).await.map_err(AppError::SeaORM)?;
-        }
-
-        parent_id_map.insert(source_group.id.clone(), new_group_id.clone());
-
-        Ok(new_group_id)
-    }
-
-    let mut parent_id_map = std::collections::HashMap::new();
-    let _root_group_id = copy_group_with_children(&sea_db, &source_group, &user_id, naive_now, &mut parent_id_map).await?;
-
-    let mut to_process: Vec<String> = vec![source_group.id.clone()];
-    while let Some(current_parent_id) = to_process.pop() {
-        let children = groups::Entity::find()
-            .filter(groups::Column::ParentId.eq(&current_parent_id))
-            .all(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?;
-
-        for child in children {
-            if let Some(new_parent_id) = parent_id_map.get(&current_parent_id) {
-                let new_child_id = Uuid::new_v4().to_string();
-
-                let new_child = groups::ActiveModel {
-                    id: Set(new_child_id.clone()),
-                    name: Set(child.name),
-                    icon: Set(child.icon),
-                    user_id: Set(user_id.clone()),
-                    description: Set(child.description),
-                    category: Set(child.category),
-                    parent_id: Set(Some(new_parent_id.clone())),
-                    nesting_level: Set(child.nesting_level),
-                    display_order: Set(child.display_order),
-                    enable_groupshelf: Set(Some(false)),
-                    created_at: Set(Some(naive_now)),
-                    updated_at: Set(Some(naive_now)),
-                };
-
-                let _created_child = new_child.insert(&sea_db).await.map_err(AppError::SeaORM)?;
-
-                let child_channels = channels::Entity::find()
-                    .filter(channels::Column::GroupId.eq(&child.id))
-                    .all(&sea_db)
-                    .await
-                    .map_err(AppError::SeaORM)?;
-
-                for channel in child_channels {
-                    let new_channel_id = format!("{}/{}", user_id, Uuid::new_v4().to_string());
-                    let new_channel = channels::ActiveModel {
-                        id: Set(new_channel_id),
-                        group_id: Set(new_child_id.clone()),
-                        user_id: Set(user_id.clone()),
-                        name: Set(channel.name),
-                        thumbnail: Set(channel.thumbnail),
-                        channel_id: Set(channel.channel_id),
-                        content_type: Set(channel.content_type),
-                        url: Set(channel.url),
-                        new_content: Set(channel.new_content),
-                        created_at: Set(Some(naive_now)),
-                        updated_at: Set(Some(naive_now)),
-                    };
-                    new_channel.insert(&sea_db).await.map_err(AppError::SeaORM)?;
-                }
-
-                parent_id_map.insert(child.id.clone(), new_child_id);
-                to_process.push(child.id);
-            }
-        }
-    }
+    let new_root = copy_group_tree(
+        sea_db.get_postgres_connection_pool(),
+        &source_group.id,
+        &user_id,
+        &source_group.name,
+    )
+    .await?;
 
     let created_group = groups::Entity::find()
-        .filter(groups::Column::Id.eq(parent_id_map.get(&source_group.id).unwrap()))
+        .filter(groups::Column::Id.eq(&new_root))
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?
+        .await?
         .ok_or_else(|| AppError::NotFound("Created group not found".to_string()))?;
 
-    let groupshelf_pattern = format!("user:{}:groupshelf:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&groupshelf_pattern).await {
-        tracing::warn!("copy_groupshelf_group: redis DEL groupshelf error: {:?}", e);
-    }
-    let groups_pattern = format!("user:{}:groups:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&groups_pattern).await {
-        tracing::warn!("copy_groupshelf_group: redis DEL groups error: {:?}", e);
-    }
+    redis_cache.invalidate_user(&user_id).await;
 
     let response_group = Group {
         id: Some(created_group.id),
@@ -1077,9 +742,9 @@ pub struct SubgroupFlat {
     pub enable_groupshelf: Option<bool>,
 }
 
-#[tracing::instrument(name = "Get subgroups by group ID", skip(cookies, inner))]
+#[tracing::instrument(name = "Get subgroups by group ID", skip(inner))]
 pub async fn get_subgroups_by_channel(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<Vec<SubgroupFlat>>, AppError> {
@@ -1089,23 +754,11 @@ pub async fn get_subgroups_by_channel(
         ..
     } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
+    let cache_key = redis_cache
+        .user_key(&user_id, &format!("subgroups:{}", group_id))
+        .await;
 
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-
-    let cache_key = format!("user:{}:subgroups:{}", user_id, group_id);
-
-    if let Ok(Some(cached)) = redis_cache
-        .get_json::<Vec<SubgroupFlat>>(&cache_key)
-        .await
-    {
+    if let Ok(Some(cached)) = redis_cache.get_json::<Vec<SubgroupFlat>>(&cache_key).await {
         return Ok(Json(cached));
     }
 
@@ -1129,8 +782,7 @@ pub async fn get_subgroups_by_channel(
             .column(groups::Column::EnableGroupshelf)
             .into_model::<SubgroupFlat>()
             .all(&sea_db)
-            .await
-            .map_err(AppError::SeaORM)?;
+            .await?;
 
         for child in children {
             subgroups.push(child.clone());

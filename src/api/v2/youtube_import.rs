@@ -21,14 +21,13 @@
 //!
 //! The app groups + creates entities itself (limits/dedupes stay app-side).
 
+use crate::api::common::middleware::AuthUser;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tower_cookies::Cookies;
 
 use crate::api::v1::auth::renew_token;
-use crate::api::v1::user::get_email_from_token;
 use crate::errors::AppError;
 use crate::InnerState;
 use axum::{extract::State, Json};
@@ -106,16 +105,33 @@ fn parse_link(raw_line: &str) -> ParsedLink {
     if raw.is_empty() {
         return ParsedLink::Invalid("Empty line".into());
     }
-    if raw.starts_with('@') && raw.len() >= 4 && raw[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
+    if raw.starts_with('@')
+        && raw.len() >= 4
+        && raw[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
         return ParsedLink::Handle(raw[1..].to_string());
     }
-    let with_scheme = if raw.contains("://") { raw.to_string() } else { format!("https://{raw}") };
+    let with_scheme = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
     let Ok(url) = url::Url::parse(&with_scheme) else {
         return ParsedLink::Invalid("Not a YouTube URL or @handle".into());
     };
 
     let host = url.host_str().unwrap_or("").to_lowercase();
-    if !["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com"].contains(&host.as_str()) {
+    if ![
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtu.be",
+        "music.youtube.com",
+    ]
+    .contains(&host.as_str())
+    {
         return ParsedLink::Invalid("Not a YouTube URL".into());
     }
 
@@ -156,7 +172,11 @@ fn parse_link(raw_line: &str) -> ParsedLink {
 /* ------------------------------------------------------------------ */
 
 fn find_page_channel_id(html: &str) -> Option<String> {
-    for needle in ["\"externalId\":\"", "channel_id=", "itemprop=\"channelId\" content=\""] {
+    for needle in [
+        "\"externalId\":\"",
+        "channel_id=",
+        "itemprop=\"channelId\" content=\"",
+    ] {
         if let Some(i) = html.find(needle) {
             let rest = &html[i + needle.len()..];
             let end = rest.find(['"', '<', '&', ' ']).unwrap_or(0);
@@ -178,85 +198,39 @@ fn find_meta_og(html: &str, property: &str) -> Option<String> {
 }
 
 fn unescape_html(s: &str) -> String {
-    s.replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">")
-}
-
-/// Finds `"needle":"<captured>"` (JSON-string double-escaped tolerated).
-fn find_json_string(html: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let mut idx = 0;
-    while let Some(i) = html[idx..].find(&needle) {
-        let at = idx + i;
-        let after = &html[at + needle.len()..];
-        let rest = after.trim_start();
-        if let Some(stripped) = rest.strip_prefix(":") {
-            let s = stripped.trim_start();
-            if let Some(s) = s.strip_prefix("\"") {
-                let mut out = String::new();
-                let mut chars = s.chars();
-                let mut closed = false;
-                while let Some(c) = chars.next() {
-                    match c {
-                        '\\' => {
-                            if let Some(n) = chars.next() {
-                                match n {
-                                    'n' => out.push('\n'),
-                                    '/' => out.push('/'),
-                                    '"' => out.push('"'),
-                                    '\\' => out.push('\\'),
-                                    'u' => {
-                                        // Take the next 4 hex digits if present.
-                                        let hex: String = chars.by_ref().take(4).collect();
-                                        if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                                            if let Some(c) = char::from_u32(cp) {
-                                                out.push(c);
-                                            }
-                                        }
-                                    }
-                                    other => out.push(other),
-                                }
-                            }
-                        }
-                        '"' => {
-                            closed = true;
-                            break;
-                        }
-                        other => out.push(other),
-                    }
-                }
-                if closed {
-                    return Some(unescape_html(&out));
-                }
-            }
-        }
-        idx = at + needle.len();
-    }
-    None
+    s.replace("&amp;", "&")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
 }
 
 /// Parse YouTube count text such as `3.53M subscribers` / `1,234 videos`.
+/// The multiplier is the suffix right after the number, not any letter in
+/// the text (the "b" of "subscribers" used to make 512 into 512 billion).
 fn parse_count_text(text: &str) -> Option<i64> {
-    let num_part: String = text.chars().take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.').collect();
-    let num_part = num_part.replace(',', "");
-    if num_part.is_empty() {
-        return None;
-    }
-    let mult: i64 = if text.contains('K') || text.contains('k') {
-        1_000
-    } else if text.contains('M') || text.contains('m') {
-        1_000_000
-    } else if text.contains('B') || text.contains('b') {
-        1_000_000_000
-    } else {
-        1
+    let text = text.trim_start();
+    let num_len = text
+        .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+        .unwrap_or(text.len());
+    let number: f64 = text[..num_len].replace(',', "").parse().ok()?;
+    let mult = match text[num_len..].trim_start().chars().next() {
+        Some('K' | 'k') => 1e3,
+        Some('M') => 1e6,
+        Some('B') => 1e9,
+        _ => 1.0,
     };
-    num_part.parse::<f64>().ok().map(|v| (v * mult as f64) as i64)
+    Some((number * mult).round() as i64)
 }
 
 /// Extract the human label following a `"simpleText":"…"` occurrence after `after_key`.
 fn find_simple_text_after(html: &str, after_key: &str) -> Option<String> {
     let i = html.find(after_key)?;
-    let window = &html[i..i + 800.min(html.len() - i)];
+    let mut end = (i + 800).min(html.len());
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let window = &html[i..end];
     let needle = "\"simpleText\":\"";
     let j = window.find(needle)?;
     let rest = &window[j + needle.len()..];
@@ -303,7 +277,9 @@ fn draft_from_html(html: &str, channel_id: String) -> Option<DraftChannel> {
 fn extract_channel_identifier(url: &str) -> Option<String> {
     let idx = url.find("/channel/")?;
     let rest = &url[idx + 9..];
-    let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').unwrap_or(rest.len());
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .unwrap_or(rest.len());
     Some(rest[..end].to_string()).filter(|s| s.starts_with("UC") && s.len() >= 22)
 }
 
@@ -335,8 +311,15 @@ async fn finish_channel(client: &Client, channel_id: String) -> Result<DraftChan
 
 async fn resolve_video(client: &Client, video_id: &str) -> Result<DraftChannel, String> {
     // oEmbed gives the trusted channel identity even on watch pages.
-    let url = format!("https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2F{video_id}&format=json");
-    let res = client.get(&url).header("accept-language", "en").send().await.map_err(|e| format!("network: {e}"))?;
+    let url = format!(
+        "https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2F{video_id}&format=json"
+    );
+    let res = client
+        .get(&url)
+        .header("accept-language", "en")
+        .send()
+        .await
+        .map_err(|e| format!("network: {e}"))?;
     if !res.status().is_success() {
         return Err(format!("video oEmbed returned {}", res.status()));
     }
@@ -456,7 +439,9 @@ struct YtPlaylistMetaSnippet {
 /// Expired tokens are renewed first — renewal failures fall through to
 /// "not synced" semantics on the caller.
 async fn user_google_token(inner: &InnerState, email: &str) -> Option<String> {
-    let InnerState { db, oauth_clients, .. } = inner;
+    let InnerState {
+        db, oauth_clients, ..
+    } = inner;
     let query = "SELECT * FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) and provider = 'google'";
 
     match sqlx::query(query).bind(email).fetch_one(db).await {
@@ -465,7 +450,6 @@ async fn user_google_token(inner: &InnerState, email: &str) -> Option<String> {
             if expires_at >= Utc::now() {
                 return Some(bearer.get("session_id"));
             }
-            tracing::debug!("youtube-import: google session expired, renewing");
             if renew_token(db.clone(), oauth_clients.google.clone(), email.to_string())
                 .await
                 .is_err()
@@ -483,13 +467,9 @@ async fn user_google_token(inner: &InnerState, email: &str) -> Option<String> {
                 }
             }
         }
-        Err(e) => {
-            tracing::debug!("youtube-import: no google session for {email}: {e}");
-            None
-        }
+        Err(_) => None,
     }
 }
-
 
 /// Resolve one playlist id into deduped channel drafts (owner of each video),
 /// plus the playlist title when the meta lookup works.
@@ -511,7 +491,12 @@ async fn resolve_playlist(
             url.push_str("&pageToken=");
             url.push_str(t);
         }
-        let res = client.get(&url).bearer_auth(token).send().await.map_err(|e| format!("network: {e}"))?;
+        let res = client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("network: {e}"))?;
         if !res.status().is_success() {
             let status = res.status();
             let _ = res.text().await;
@@ -522,7 +507,10 @@ async fn resolve_playlist(
             };
             return Err(format!("{msg} ({status})"));
         }
-        let json: YtPlaylistItems = res.json().await.map_err(|e| format!("playlist json: {e}"))?;
+        let json: YtPlaylistItems = res
+            .json()
+            .await
+            .map_err(|e| format!("playlist json: {e}"))?;
         for item in json.items {
             let owner = item
                 .snippet
@@ -551,11 +539,19 @@ async fn resolve_playlist(
             "https://www.googleapis.com/youtube/v3/channels?part=snippet&id={}&maxResults=50",
             chunk.join(",")
         );
-        let res = client.get(&url).bearer_auth(token).send().await.map_err(|e| format!("network: {e}"))?;
+        let res = client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("network: {e}"))?;
         if !res.status().is_success() {
             return Err(format!("channel lookup failed ({})", res.status()));
         }
-        let json: YtChannelList = res.json().await.map_err(|e| format!("channels json: {e}"))?;
+        let json: YtChannelList = res
+            .json()
+            .await
+            .map_err(|e| format!("channels json: {e}"))?;
         for item in json.items {
             let (name, thumbnail) = match &item.snippet {
                 Some(s) => (
@@ -580,7 +576,7 @@ async fn resolve_playlist(
 
     // 3) Playlist title (cosmetic — naming the destination group).
     let title = match client
-        .get(&format!(
+        .get(format!(
             "https://www.googleapis.com/youtube/v3/playlists?part=snippet&id={playlist_id}"
         ))
         .bearer_auth(token)
@@ -615,12 +611,13 @@ enum Resolved {
 }
 
 /// Resolve one pasted line — pure per-line logic, safe to run concurrently.
-async fn resolve_link(
-    client: &Client,
-    google_token: Option<&String>,
-    raw_line: &str,
-) -> Resolved {
-    let fail = |error: String| Resolved::Failed(ResolveError { raw: raw_line.to_string(), error });
+async fn resolve_link(client: &Client, google_token: Option<&String>, raw_line: &str) -> Resolved {
+    let fail = |error: String| {
+        Resolved::Failed(ResolveError {
+            raw: raw_line.to_string(),
+            error,
+        })
+    };
     match parse_link(raw_line) {
         ParsedLink::ChannelId(id) => match finish_channel(client, id).await {
             Ok(d) => Resolved::Channel(d),
@@ -664,28 +661,16 @@ async fn resolve_link(
 /// width ~8 links are in flight, typically finishing in a couple of seconds.
 const RESOLVE_CONCURRENCY: usize = 8;
 
-#[tracing::instrument(name = "Resolve YouTube links", skip(cookies, inner))]
+#[tracing::instrument(name = "Resolve YouTube links", skip(inner))]
 pub async fn resolve(
-    cookies: Cookies,
+    AuthUser { email, .. }: AuthUser,
     State(inner): State<InnerState>,
     Json(req): Json<ResolveRequest>,
 ) -> Result<Json<ResolveResponse>, AppError> {
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing auth token")));
-    }
-    // Token → email (for the Google session lookup later) + validity check
-    // (auth middleware already did the heavy lifting).
-    let email = get_email_from_token(auth_token).await.map_err(|e| {
-        tracing::warn!("youtube-import: token validation failed: {e}");
-        e
-    })?;
-
     if req.links.len() > 50 {
-        return Err(AppError::Validation("Resolve at most 50 links per request".into()));
+        return Err(AppError::Validation(
+            "Resolve at most 50 links per request".into(),
+        ));
     }
 
     // Shared client from app state — pooled connections, browser UA.
@@ -710,7 +695,12 @@ pub async fn resolve(
         .map(|(idx, raw)| {
             let client = client.clone();
             let google_token = google_token.clone();
-            async move { (idx, resolve_link(&client, google_token.as_ref(), &raw).await) }
+            async move {
+                (
+                    idx,
+                    resolve_link(&client, google_token.as_ref(), &raw).await,
+                )
+            }
         })
         .buffer_unordered(RESOLVE_CONCURRENCY)
         .collect()
@@ -726,7 +716,10 @@ pub async fn resolve(
     for (_, resolved) in ordered {
         match resolved {
             Resolved::Channel(d) => channels.push(d),
-            Resolved::Playlist { channels: mut playlist_channels, playlist } => {
+            Resolved::Playlist {
+                channels: mut playlist_channels,
+                playlist,
+            } => {
                 playlists.push(playlist);
                 channels.append(&mut playlist_channels);
             }
@@ -740,6 +733,44 @@ pub async fn resolve(
 
     Ok(Json(ResolveResponse {
         success: true,
-        data: ResolvePayload { channels, errors, playlists },
+        data: ResolvePayload {
+            channels,
+            errors,
+            playlists,
+        },
     }))
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    fn count_suffix_is_the_one_after_the_number() {
+        assert_eq!(parse_count_text("512 subscribers"), Some(512));
+        assert_eq!(parse_count_text("5 comments"), Some(5));
+        assert_eq!(parse_count_text("1,234 videos"), Some(1234));
+        assert_eq!(parse_count_text("3.53M subscribers"), Some(3_530_000));
+        assert_eq!(parse_count_text("1.2K subscribers"), Some(1200));
+        assert_eq!(parse_count_text("2B views"), Some(2_000_000_000));
+        assert_eq!(parse_count_text("no number"), None);
+    }
+
+    #[test]
+    fn simple_text_window_handles_non_ascii() {
+        // The 800-byte window used to end inside a multi-byte character.
+        let html = format!(
+            "\"subscriberCountText\"{}\"simpleText\":\"512 inscritos\"",
+            "é".repeat(500)
+        );
+        assert_eq!(
+            find_simple_text_after(&html, "\"subscriberCountText\""),
+            None
+        );
+        let near = "\"subscriberCountText\":{\"simpleText\":\"1,5 mil inscrições\"}ü".to_string();
+        assert_eq!(
+            find_simple_text_after(&near, "\"subscriberCountText\"").as_deref(),
+            Some("1,5 mil inscrições")
+        );
+    }
 }

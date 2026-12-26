@@ -62,11 +62,7 @@ pub struct Model {
     #[sea_orm(has_many)]
     pub group_members: HasMany<super::group_members::Entity>,
     #[sea_orm(has_many)]
-    pub sessions: HasMany<super::sessions::Entity>,
-    #[sea_orm(has_many)]
     pub subscription_plans_users: HasMany<super::subscription_plans_users::Entity>,
-    #[sea_orm(has_many)]
-    pub youtube_channels: HasMany<super::youtube_channels::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

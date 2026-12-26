@@ -16,48 +16,43 @@ use crate::email::EmailClient;
 
 use crate::db::init_db;
 
-use crate::system::create_system_router;
-use crate::api::common::tracing::{make_custom_span, on_custom_request, on_custom_response, on_custom_failure};
-use crate::api::common::body_logger::log_request_response_body;
 use crate::api::common::metrics::http_metrics;
+use crate::api::common::tracing::{
+    make_custom_span, on_custom_failure, on_custom_request, on_custom_response,
+};
+use crate::system::create_system_router;
 
 use anyhow::Result;
-use axum::extract::FromRef;
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderMap, HeaderName};
-use axum::{Extension, Router};
-use bytes::BytesMut;
-use hyper::Method;
-use sea_orm::{Database, DatabaseConnection};
+use axum::http::HeaderName;
+use axum::http::Method;
+use axum::Router;
+use sea_orm::{DatabaseConnection, SqlxPostgresConnector};
 use sqlx::PgPool;
 use std::error::Error;
-use time::Duration;
 use tower::ServiceBuilder;
 use tower_cookies::CookieManagerLayer;
 use tower_http::cors::CorsLayer;
-use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
 
-use std::sync::{Arc, RwLock};
 use tower_http::trace::TraceLayer;
 use tracing::Level;
 
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tracing_otel_extra::{
-    get_resource, init_env_filter, init_logger_provider, init_meter_provider, init_tracing_subscriber
+    get_resource, init_env_filter, init_logger_provider, init_meter_provider,
+    init_tracing_subscriber,
 };
 
+use crate::api::common::cache::RedisCache;
+use deadpool_redis::{Config as RedisConfig, Runtime};
 use opentelemetry::global;
 use opentelemetry::KeyValue;
 use opentelemetry_otlp::SpanExporter;
 use opentelemetry_sdk::trace::{RandomIdGenerator, Sampler, SdkTracerProvider};
-use deadpool_redis::{Config as RedisConfig, Runtime};
-use crate::api::common::cache::RedisCache;
 
-struct AppState {
-    inner: InnerState,
-}
-
-use crate::api::v1::oauth::{build_google_oauth_client, build_discord_oauth_client, build_apple_oauth_client, OAuthClients};
+use crate::api::v1::oauth::{
+    build_apple_oauth_client, build_discord_oauth_client, build_google_oauth_client, OAuthClients,
+};
 
 #[derive(Clone, Debug)]
 struct InnerState {
@@ -72,22 +67,10 @@ struct InnerState {
     pub http_client: reqwest::Client,
 }
 
-#[derive(Default)]
-pub struct HeaderAppState {
-    pub headers: HeaderMap,
-    pub body: BytesMut,
-}
-
-impl FromRef<AppState> for InnerState {
-    fn from_ref(app_state: &AppState) -> InnerState {
-        app_state.inner.clone()
-    }
-}
-
-pub type SharedState = Arc<RwLock<HeaderAppState>>;
-
 fn otlp_env_var(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn traces_endpoint_from_env() -> Option<String> {
@@ -131,8 +114,6 @@ fn traces_protocol_from_env() -> String {
         .to_ascii_lowercase()
 }
 
-
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     dotenvy::dotenv().ok();
@@ -171,13 +152,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         builder.build()?
     };
     tracing::info!(
-        endpoint = span_exporter_endpoint.as_deref().unwrap_or("default (localhost:4317)"),
+        endpoint = span_exporter_endpoint
+            .as_deref()
+            .unwrap_or("default (localhost:4317)"),
         protocol = span_exporter_protocol.as_str(),
         "OTLP span exporter initialized"
     );
 
     let tracer_provider = SdkTracerProvider::builder()
-        .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(1.0))))
+        .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
+            1.0,
+        ))))
         .with_id_generator(RandomIdGenerator::default())
         .with_resource(resource.clone())
         .with_batch_exporter(span_exporter)
@@ -222,24 +207,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     tracing::info!("Starting Groupify API server");
 
-    let shared_state = Arc::new(RwLock::new(HeaderAppState::default()));
+    let email_client = EmailClient::new(std::env::var("EMAIL_BASE_URL")?, std::env::var("EMAIL")?);
 
-    let email_client = EmailClient::new(
-        std::env::var("EMAIL_BASE_URL")?,
-        std::env::var("EMAIL")?,
-    );
-
-    let database_url = std::env::var("DATABASE_URL")?;
     let db = init_db().await?;
-    let sea_db = Database::connect(&database_url).await?;
+    // SeaORM runs on the same pool, so the app holds one set of connections.
+    let sea_db = SqlxPostgresConnector::from_sqlx_postgres_pool(db.clone());
     let cfg = RedisConfig::from_url(std::env::var("REDIS_URL").unwrap());
     let redis_pool = cfg.create_pool(Some(Runtime::Tokio1)).unwrap();
     let redis_cache = RedisCache { pool: redis_pool };
-
-    let session_store = MemoryStore::default();
-    let session = SessionManagerLayer::new(session_store)
-        .with_secure(false)
-        .with_expiry(Expiry::OnInactivity(Duration::days(120)));
 
     let oauth_id = std::env::var("GOOGLE_OAUTH_CLIENT_ID")?;
     let oauth_secret = std::env::var("GOOGLE_OAUTH_CLIENT")?;
@@ -278,9 +253,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         redis_cache,
     };
 
-   let origins = [
-        "chrome-extension://dmdgaegnpjnnkcbdngfgkhlehlccbija".parse().unwrap(),
-        "chrome-extension://jbifilepodgklfkblilibnbbbncjphde".parse().unwrap(),
+    let origins = [
+        "chrome-extension://dmdgaegnpjnnkcbdngfgkhlehlccbija"
+            .parse()
+            .unwrap(),
+        "chrome-extension://jbifilepodgklfkblilibnbbbncjphde"
+            .parse()
+            .unwrap(),
         "https://localhost".parse().unwrap(),
         "http://localhost".parse().unwrap(),
         "http://localhost:3000".parse().unwrap(),
@@ -300,7 +279,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Method::DELETE,
             Method::PATCH,
         ])
-        .allow_headers([CONTENT_TYPE, HeaderName::from_static("x-correlation-id"), HeaderName::from_static("x-request-id")])
+        .allow_headers([
+            CONTENT_TYPE,
+            HeaderName::from_static("x-correlation-id"),
+            HeaderName::from_static("x-request-id"),
+        ])
         .allow_origin(origins)
         .allow_credentials(true)
         // Let browsers reuse a preflight answer for 2 hours (Chrome's cap)
@@ -309,7 +292,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         // visitor paid an extra OPTIONS round trip before the real request.
         .max_age(std::time::Duration::from_secs(2 * 60 * 60));
 
-    // Build the main application with versioned routes
     tracing::info!("Building application router with versioned routes");
 
     let app = Router::new()
@@ -317,11 +299,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .merge(create_v1_routes(app_state.clone()).with_state(app_state.clone()))
         .merge(create_v2_router(app_state.clone()).with_state(app_state.clone()))
         .merge(create_v3_router(app_state.clone()).with_state(app_state.clone()))
-        // Apply middleware layers
-        .layer(axum::middleware::from_fn(log_request_response_body))
         .layer(cors)
         .layer(CookieManagerLayer::new())
-        .layer(session)
         .layer(
             ServiceBuilder::new()
                 .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
@@ -334,8 +313,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 )
                 .layer(PropagateRequestIdLayer::x_request_id()),
         )
-        .layer(axum::middleware::from_fn(http_metrics))
-        .layer(Extension(shared_state));
+        .layer(axum::middleware::from_fn(http_metrics));
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3010")
         .await
@@ -363,10 +341,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::traces_endpoint_from_env;
-    use std::sync::Mutex;
     use opentelemetry::global;
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
+    use std::sync::Mutex;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::Registry;
 
@@ -399,7 +377,10 @@ mod tests {
     fn traces_endpoint_appends_v1_traces_for_http_without_signal_path() {
         let _g = ENV_LOCK.lock().unwrap();
         clear_otel_env();
-        set_env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://collector.example.com:4318");
+        set_env(
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "https://collector.example.com:4318",
+        );
         set_env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf");
         assert_eq!(
             traces_endpoint_from_env().as_deref(),
@@ -427,7 +408,10 @@ mod tests {
     fn traces_endpoint_is_bare_for_grpc() {
         let _g = ENV_LOCK.lock().unwrap();
         clear_otel_env();
-        set_env("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example.com:4317");
+        set_env(
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "https://collector.example.com:4317",
+        );
         assert_eq!(
             traces_endpoint_from_env().as_deref(),
             Some("https://collector.example.com:4317")
@@ -439,7 +423,10 @@ mod tests {
     fn traces_endpoint_remapped_from_metrics_endpoint() {
         let _g = ENV_LOCK.lock().unwrap();
         clear_otel_env();
-        set_env("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "https://collector.example.com:4318/v1/metrics");
+        set_env(
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            "https://collector.example.com:4318/v1/metrics",
+        );
         set_env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf");
         assert_eq!(
             traces_endpoint_from_env().as_deref(),

@@ -12,7 +12,7 @@
 //! sets `TEST_DATABASE_URL`. Tests that need a database skip (with a notice)
 //! when the variable is absent, so plain `cargo test` still runs the rest.
 
-use sea_orm::{Database, DatabaseConnection};
+use sea_orm::DatabaseConnection;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
 use url::Url;
@@ -42,7 +42,10 @@ pub fn assert_local_database_url(raw: &str) -> Url {
 impl TestDb {
     /// A fresh migrated database, or `None` when `TEST_DATABASE_URL` is unset.
     pub async fn new() -> Option<Self> {
-        let Some(admin_url) = std::env::var("TEST_DATABASE_URL").ok().filter(|v| !v.is_empty()) else {
+        let Some(admin_url) = std::env::var("TEST_DATABASE_URL")
+            .ok()
+            .filter(|v| !v.is_empty())
+        else {
             eprintln!("TEST_DATABASE_URL not set; skipping database test (run scripts/test.sh)");
             return None;
         };
@@ -69,12 +72,40 @@ impl TestDb {
             .expect("connect to test database");
         sqlx::migrate!().run(&pool).await.expect("run migrations");
 
-        let sea = Database::connect(db_url.as_str())
-            .await
-            .expect("sea-orm connect to test database");
+        let sea = sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool.clone());
 
         Some(Self { pool, sea })
     }
+}
+
+/// The throwaway Redis from scripts/test.sh, or an address where nothing
+/// listens. Never a remote host.
+pub fn test_redis_url() -> String {
+    match std::env::var("TEST_REDIS_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+    {
+        Some(url) => {
+            let parsed = Url::parse(&url).expect("TEST_REDIS_URL must be a URL");
+            assert!(
+                matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+                "TEST_REDIS_URL must point at a local Redis, got {url}"
+            );
+            url
+        }
+        None => "redis://127.0.0.1:1/0".to_string(),
+    }
+}
+
+/// A cache on the throwaway Redis, or None (test skips) when there is none.
+pub fn test_cache() -> Option<crate::api::common::cache::RedisCache> {
+    std::env::var("TEST_REDIS_URL")
+        .ok()
+        .filter(|u| !u.is_empty())?;
+    let pool = deadpool_redis::Config::from_url(test_redis_url())
+        .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+        .ok()?;
+    Some(crate::api::common::cache::RedisCache { pool })
 }
 
 /// Row builders for tests. Ids are random so tests never collide.
@@ -119,18 +150,20 @@ pub mod fixtures {
     }
 
     pub async fn member(pool: &PgPool, group_id: &str, user_id: &str, role: &str) {
-        sqlx::query("INSERT INTO group_members (id, group_id, user_id, role) VALUES ($1, $2, $3, $4)")
-            .bind(new_id())
-            .bind(group_id)
-            .bind(user_id)
-            .bind(role)
-            .execute(pool)
-            .await
-            .expect("insert group member");
+        sqlx::query(
+            "INSERT INTO group_members (id, group_id, user_id, role) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(new_id())
+        .bind(group_id)
+        .bind(user_id)
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("insert group member");
     }
 
     pub async fn channel(pool: &PgPool, owner: &str, group_id: &str) {
-        sqlx::query("INSERT INTO channels (id, group_id, name, thumbnail, user_id) VALUES ($1, $2, 'c', 't', $3)")
+        sqlx::query("INSERT INTO channels (id, group_id, name, thumbnail, user_id, channel_id) VALUES ($1, $2, 'c', 't', $3, 'UC' || $1)")
             .bind(new_id())
             .bind(group_id)
             .bind(owner)
@@ -162,15 +195,20 @@ impl TestDb {
     /// App state backed by this database. Redis, e-mail and OAuth point at
     /// dummy local values: the pool only connects when used.
     pub fn inner_state(&self) -> crate::InnerState {
-        use crate::api::v1::oauth::{build_discord_oauth_client, build_google_oauth_client, OAuthClients};
-        let redis_pool = deadpool_redis::Config::from_url("redis://127.0.0.1:1/0")
+        use crate::api::v1::oauth::{
+            build_discord_oauth_client, build_google_oauth_client, OAuthClients,
+        };
+        let redis_pool = deadpool_redis::Config::from_url(test_redis_url())
             .create_pool(Some(deadpool_redis::Runtime::Tokio1))
             .expect("redis pool");
         let google = build_google_oauth_client("test".into(), "test".into());
         crate::InnerState {
             db: self.pool.clone(),
             sea_db: self.sea.clone(),
-            email_client: crate::email::EmailClient::new("http://127.0.0.1:1".into(), "test".into()),
+            email_client: crate::email::EmailClient::new(
+                "http://127.0.0.1:1".into(),
+                "test".into(),
+            ),
             oauth_clients: OAuthClients {
                 apple: google.clone(),
                 google,
@@ -182,19 +220,23 @@ impl TestDb {
     }
 }
 
-/// Cookies carrying a valid `auth-token` for `user_id`/`email`, signed with
-/// the test `PAS_TKN`.
-pub fn auth_cookies(email: &str, user_id: &str) -> tower_cookies::Cookies {
+/// A valid JWT for `user_id`/`email`, signed with the test `PAS_TKN`.
+pub fn auth_token(email: &str, user_id: &str) -> String {
     static KEY: std::sync::Once = std::sync::Once::new();
     KEY.call_once(|| {
         if std::env::var("PAS_TKN").is_err() {
             std::env::set_var("PAS_TKN", "test-signing-key");
         }
     });
-    let token = crate::api::v1::login::generate_token(email, user_id).expect("token");
-    let cookies = tower_cookies::Cookies::default();
-    cookies.add(tower_cookies::Cookie::new("auth-token", token));
-    cookies
+    crate::api::v1::login::generate_token(email, user_id).expect("token")
+}
+
+/// An authenticated caller, as the `AuthUser` extractor would produce it.
+pub fn auth_user(email: &str, user_id: &str) -> crate::api::common::middleware::AuthUser {
+    crate::api::common::middleware::AuthUser {
+        user_id: user_id.into(),
+        email: email.into(),
+    }
 }
 
 /// Skip the current test when no throwaway database is configured.

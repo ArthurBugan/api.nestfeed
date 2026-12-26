@@ -1,19 +1,15 @@
-use crate::api::v1::oauth::Session;
+use crate::api::common::middleware::AuthUser;
 use crate::authentication::compute_password_hash;
-use crate::authentication::password::{Credentials};
-use crate::api::v1::login::Claims;
 use crate::errors::AppError; // Added
 use crate::InnerState;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::http::{HeaderMap, HeaderName};
-use axum::http::{StatusCode};
 use axum::Json;
-use chrono::{NaiveDateTime};
-use jsonwebtoken::{decode, DecodingKey, Validation, Algorithm};
+use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{Executor, FromRow, PgPool, Postgres, Transaction};
-use tower_cookies::Cookies;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize, FromRow, Clone, Default)]
@@ -61,7 +57,6 @@ pub struct UpdatePasswordRequest {
     pub password_confirmation: String,
 }
 
-
 #[tracing::instrument(name = "Saving new user in the database", skip(user, transaction), err)]
 pub async fn create_user(
     transaction: &mut Transaction<'_, Postgres>,
@@ -69,25 +64,20 @@ pub async fn create_user(
 ) -> Result<String, AppError> {
     let uuid = Uuid::new_v4().to_string();
 
-    tracing::info!(
-        "Attempting to create user with id {} and email {}",
-        uuid,
-        user.email
-    );
-
-    // First, check if user already exists
     let existing_user_check = sqlx::query_as::<_, User>(r#"SELECT * FROM users WHERE email = $1"#)
-    .bind(&user.email)
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to check for existing user: {}", e);
-        AppError::Database(anyhow::Error::from(e).context("Failed to check for existing user"))
-    })?;
+        .bind(&user.email)
+        .fetch_optional(&mut **transaction)
+        .await?;
 
     if existing_user_check.is_some() {
-        tracing::warn!("Attempted to create user with existing email: {}", user.email);
-        return Err(AppError::Conflict(format!("User with email '{}' already exists", user.email)));
+        tracing::warn!(
+            "Attempted to create user with existing email: {}",
+            user.email
+        );
+        return Err(AppError::Conflict(format!(
+            "User with email '{}' already exists",
+            user.email
+        )));
     }
 
     let password_hash = match user.encrypted_password {
@@ -104,31 +94,33 @@ pub async fn create_user(
 
     transaction.execute(query).await.map_err(|e| {
         tracing::error!("Failed to insert user into database: {}", e);
-        
-        // Handle specific database constraint violations
-        match &e {
-            sqlx::Error::Database(db_err) => {
-                if let Some(constraint) = db_err.constraint() {
-                    match constraint {
-                        "users_email_key" | "users_email_unique" => {
-                            return AppError::Conflict(format!("User with email '{}' already exists", user.email));
-                        }
-                        _ => {
-                            tracing::error!("Database constraint violation: {}", constraint);
-                        }
+
+        if let sqlx::Error::Database(db_err) = &e {
+            if let Some(constraint) = db_err.constraint() {
+                match constraint {
+                    "users_email_key" | "users_email_unique" => {
+                        return AppError::Conflict(format!(
+                            "User with email '{}' already exists",
+                            user.email
+                        ));
                     }
-                }
-                
-                // Check for duplicate key error codes (PostgreSQL specific)
-                if let Some(code) = db_err.code() {
-                    if code == "23505" { // unique_violation
-                        return AppError::Conflict(format!("User with email '{}' already exists", user.email));
+                    _ => {
+                        tracing::error!("Database constraint violation: {}", constraint);
                     }
                 }
             }
-            _ => {}
+
+            if let Some(code) = db_err.code() {
+                if code == "23505" {
+                    // unique_violation
+                    return AppError::Conflict(format!(
+                        "User with email '{}' already exists",
+                        user.email
+                    ));
+                }
+            }
         }
-        
+
         AppError::Database(anyhow::Error::from(e).context("Failed to create user"))
     })?;
 
@@ -144,26 +136,18 @@ pub async fn create_user(
         now
     )
     .execute(&mut **transaction)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to assign default subscription to new user: {}", e);
-        AppError::Database(anyhow::Error::from(e).context("Failed to assign default subscription"))
-    })?;
+    .await?;
 
-    tracing::info!("Successfully created user with id: {} and assigned to default plan {}", uuid, default_plan_id);
     Ok(uuid)
 }
 
 #[tracing::instrument(name = "Get stored credentials", skip(email, pool))]
-pub async fn get_stored_credentials(
-    email: &str,
-    pool: &PgPool,
-) -> Result<User, AppError> { // Changed return type
+pub async fn get_stored_credentials(email: &str, pool: &PgPool) -> Result<User, AppError> {
+    // Changed return type
     let row = sqlx::query_as::<_, User>(r#"SELECT * FROM users WHERE email = $1"#)
         .bind(email)
         .fetch_one(pool)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to get stored credentials")))?;
+        .await?;
 
     Ok(row)
 }
@@ -172,14 +156,16 @@ pub async fn get_stored_credentials(
 pub async fn get_confirmation_token_from_user(
     pool: &PgPool,
     confirmation_token: String,
-) -> Result<String, AppError> { // Changed return type
+) -> Result<String, AppError> {
+    // Changed return type
     let id = sqlx::query_as::<_, User>(r#" SELECT * FROM users WHERE confirmation_token = $1"#)
         .bind(confirmation_token)
         .fetch_one(pool)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to get confirmation token from user")))?
+        .await?
         .id
-        .ok_or_else(|| AppError::NotFound("User ID not found for confirmation token".to_string()))?;
+        .ok_or_else(|| {
+            AppError::NotFound("User ID not found for confirmation token".to_string())
+        })?;
 
     Ok(id)
 }
@@ -188,23 +174,51 @@ pub async fn get_confirmation_token_from_user(
 pub async fn get_password_confirmation_token_from_user(
     pool: &PgPool,
     confirmation_token: String,
-) -> Result<String, AppError> { // Changed return type
-    let id = sqlx::query_as::<_, User>(r#" SELECT * FROM users WHERE recovery_token = $1"#)
-        .bind(confirmation_token)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to get password confirmation token")))?
-        .id
-        .ok_or_else(|| AppError::NotFound("User ID not found for password recovery token".to_string()))?;
+) -> Result<String, AppError> {
+    // Changed return type
+    // Reset links are valid for one hour after they were sent.
+    let id = sqlx::query_as::<_, User>(
+        r#"SELECT * FROM users
+           WHERE recovery_token = $1
+             AND recovery_sent_at > CURRENT_TIMESTAMP - INTERVAL '1 hour'"#,
+    )
+    .bind(confirmation_token)
+    .fetch_one(pool)
+    .await?
+    .id
+    .ok_or_else(|| {
+        AppError::NotFound("User ID not found for password recovery token".to_string())
+    })?;
 
     Ok(id)
 }
 
 #[tracing::instrument(name = "Get user id from email", skip(email, pool))]
-pub async fn get_user_id_from_email(
-    pool: &PgPool,
-    email: &str,
-) -> Result<String, AppError> { // Changed return type
+/// The id of the user with `email`, creating a passwordless account (for
+/// sign-in through a provider) when there is none.
+pub async fn find_or_create_user(pool: &PgPool, email: &str) -> Result<String, AppError> {
+    match get_user_id_from_email(pool, email).await {
+        Err(AppError::NotFound(_)) => {
+            let mut tx = pool.begin().await?;
+            let id = create_user(
+                &mut tx,
+                User {
+                    id: None,
+                    email: email.to_string(),
+                    encrypted_password: None,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(id)
+        }
+        other => other,
+    }
+}
+
+pub async fn get_user_id_from_email(pool: &PgPool, email: &str) -> Result<String, AppError> {
+    // Changed return type
     let id = sqlx::query_as::<_, User>(r#" SELECT * FROM users WHERE email = $1"#)
         .bind(email)
         .fetch_one(pool)
@@ -215,171 +229,69 @@ pub async fn get_user_id_from_email(
     Ok(id)
 }
 
-#[tracing::instrument(name = "Get email from original email", skip(pool))]
-pub async fn get_email_from_original_email(
-    pool: &PgPool,
-    original_email: &str,
-) -> Result<String, AppError> {
-    let session = sqlx::query_as::<_, Session>(r#"SELECT * FROM sessions WHERE original_email = $1"#)
-        .bind(original_email)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to get session from original email")))?
-        .user_id;
-    
-    tracing::info!("Email found for original email {}: user_id {}", original_email, session);
-
-    let email = sqlx::query_scalar::<_, String>(r#"SELECT email FROM users u WHERE u.id = $1"#)
-        .bind(session)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to get email from original email")))?;
-    
-    tracing::info!("Email found for original email {}: email {}", original_email, email);
-    Ok(email)
+/// Email of the caller holding `token`. Only the OAuth callbacks need this;
+/// handlers take the `AuthUser` extractor.
+pub async fn get_email_from_token(token: String) -> Result<String, AppError> {
+    Ok(crate::api::common::middleware::verify_token(&token)?.sub)
 }
 
-#[tracing::instrument(name = "Get email from token", skip(token))]
-pub async fn get_email_from_token(token: String) -> Result<String, AppError> { // Changed return type and error handling
-    let secret = std::env::var("PAS_TKN")
-        .map_err(|e| AppError::Unexpected(anyhow::anyhow!(e).context("PAS_TKN Env must be set")))?;
-    let token_data = decode::<Claims>(
-        &token,
-        &DecodingKey::from_secret(secret.as_ref()),
-        &Validation::new(Algorithm::HS256), // Specify algorithm, ensure it matches token generation
-    )
-    .map_err(|e| AppError::Authentication(anyhow::anyhow!(e).context("Failed to decode token")))?;
-
-    Ok(token_data.claims.sub)
-}
-
-pub async fn get_user_id_from_token(token: String) -> Result<String, AppError> { // Changed return type and error handling
-    let secret = std::env::var("PAS_TKN")
-        .map_err(|e| AppError::Unexpected(anyhow::anyhow!(e).context("PAS_TKN Env must be set")))?;
-    let token_data = decode::<Claims>(
-        &token,
-        &DecodingKey::from_secret(secret.as_ref()),
-        &Validation::new(Algorithm::HS256), // Specify algorithm, ensure it matches token generation
-    )
-    .map_err(|e| AppError::Unexpected(anyhow::anyhow!(e).context("Failed to decode token")))?;
-
-    Ok(token_data.claims.user_id)
-}
-
+/// The caller's preferred language: the first tag of `Accept-Language`,
+/// "en" when there is none.
 pub async fn get_language(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, String)> {
-    let header_value = match headers.get(HeaderName::from_static("accept-language")) {
-        Some(value) => value.to_str().unwrap_or("").to_string(),
-        None => String::new(),
-    };
-
-    let header_parts: Vec<&str> = header_value.split(|c| c == ',' || c == ';').collect();
-    Ok(Json(json!({ "language": header_parts[1] })))
+    let language = headers
+        .get(HeaderName::from_static("accept-language"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split([',', ';']).next())
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty() && *tag != "*")
+        .unwrap_or("en");
+    Ok(Json(json!({ "language": language })))
 }
 
 pub async fn delete_account(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
-) -> Result<Json<Value>, AppError> { // Changed return type
-    let InnerState { db, redis_cache, .. } = inner;
-
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .ok_or_else(|| AppError::Unexpected(anyhow::anyhow!("Missing auth-token cookie")));
-
-    // Now get_user_id_from_token returns Result<String, AppError>
-    let user_id = get_user_id_from_token(auth_token?).await?;
-
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&channels_pattern).await {
-        tracing::warn!("delete_account: redis DEL channels error: {:?}", e);
+) -> Result<Json<Value>, AppError> {
+    // One transaction: a failure part-way used to leave the account half
+    // deleted.
+    let mut tx = inner.db.begin().await?;
+    for sql in [
+        // Channels other people (editors) added to the user's groups too, or
+        // deleting the groups violates the foreign key.
+        "DELETE FROM channels WHERE user_id = $1 OR group_id IN (SELECT id FROM groups WHERE user_id = $1)",
+        "DELETE FROM share_links WHERE group_id IN (SELECT id FROM groups WHERE user_id = $1)",
+        "DELETE FROM groups WHERE user_id = $1",
+        "DELETE FROM youtube_channels WHERE user_id = $1",
+        "DELETE FROM subscription_plans_users WHERE user_id = $1",
+        "DELETE FROM sessions WHERE user_id = $1",
+        "DELETE FROM users WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(&user_id).execute(&mut *tx).await?;
     }
+    tx.commit().await?;
 
-    sqlx::query!("DELETE FROM channels WHERE user_id = $1", &user_id)
-        .execute(&db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete channels")))?;
-
-    sqlx::query!(
-        r#"
-        DELETE FROM share_links
-        WHERE group_id IN (
-            SELECT id FROM groups WHERE user_id = $1
-        )
-        "#,
-        user_id
-    )
-    .execute(&db)
-    .await
-    .map_err(|e| {
-        AppError::Database(
-            anyhow::Error::from(e).context("Failed to delete share_links for user's groups")
-        )
-    })?;
-
-    sqlx::query!("DELETE FROM groups WHERE user_id = $1", &user_id)
-        .execute(&db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete groups")))?;
-
-    sqlx::query!("DELETE FROM youtube_channels WHERE user_id = $1", &user_id)
-        .execute(&db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete youtube_channels")))?;
-
-
-    sqlx::query!("DELETE FROM subscription_plans_users WHERE user_id = $1", &user_id)
-        .execute(&db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete subscription_plans_users")))?;
-
-    sqlx::query!("DELETE FROM sessions WHERE user_id = $1", &user_id)
-        .execute(&db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete sessions")))?;
-
-    sqlx::query!("DELETE FROM users WHERE id = $1", &user_id)
-        .execute(&db)
-        .await
-        .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to delete user")))?;
-
-    let groups_pattern = format!("user:{}:groups:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&groups_pattern).await {
-        tracing::warn!("delete_account: redis DEL groups error: {:?}", e);
-    }
-
-    let animes_pattern = format!("user:{}:animes:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&animes_pattern).await {
-        tracing::warn!("delete_account: redis DEL animes error: {:?}", e);
-    }
-
-    let groupshelf_pattern = format!("user:{}:groupshelf:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&groupshelf_pattern).await {
-        tracing::warn!("delete_account: redis DEL groupshelf error: {:?}", e);
-    }
-
+    inner.redis_cache.invalidate_user(&user_id).await;
     Ok(Json(json!({ "success": "true" })))
 }
 
-
-#[tracing::instrument(name = "Update user password", skip(cookies, inner, payload))]
+#[tracing::instrument(name = "Update user password", skip(inner, payload))]
 pub async fn update_password(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Json(payload): Json<UpdatePasswordRequest>,
 ) -> Result<Json<Value>, AppError> {
-    let InnerState { db, .. } = inner;
+    if payload.password.is_empty() {
+        return Err(AppError::Validation(
+            "Password must not be empty".to_string(),
+        ));
+    }
+    if payload.password != payload.password_confirmation {
+        return Err(AppError::Validation(
+            "Password and confirmation do not match".to_string(),
+        ));
+    }
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .ok_or_else(|| AppError::Unexpected(anyhow::anyhow!("Missing auth-token cookie")))?;
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-    let creds = Credentials { email: user_id.clone(), password: payload.password.clone() };
-
-    let password_hash = compute_password_hash(payload.password_confirmation).await?;
-
+    let password_hash = compute_password_hash(payload.password).await?;
     sqlx::query!(
         r#"UPDATE users
            SET encrypted_password = $1,
@@ -388,9 +300,123 @@ pub async fn update_password(
         password_hash,
         user_id
     )
-    .execute(&db)
-    .await
-    .map_err(|e| AppError::Database(anyhow::Error::from(e).context("Failed to update password")))?;
+    .execute(&inner.db)
+    .await?;
 
     Ok(Json(json!({ "success": "true" })))
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use crate::test_support::{auth_user, fixtures};
+
+    async fn stored_hash(pool: &PgPool, user_id: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT encrypted_password FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn update_password_requires_matching_confirmation() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let user = fixtures::user(p, None).await;
+        let email = fixtures::email_of(p, &user).await;
+        let before = stored_hash(p, &user).await;
+
+        let mismatch = update_password(
+            auth_user(&email, &user),
+            State(db.inner_state()),
+            Json(UpdatePasswordRequest {
+                password: "new-secret-1".into(),
+                password_confirmation: "typo".into(),
+            }),
+        )
+        .await;
+        assert!(matches!(mismatch, Err(AppError::Validation(_))));
+        assert_eq!(
+            stored_hash(p, &user).await,
+            before,
+            "nothing stored on mismatch"
+        );
+
+        let _ = update_password(
+            auth_user(&email, &user),
+            State(db.inner_state()),
+            Json(UpdatePasswordRequest {
+                password: "new-secret-1".into(),
+                password_confirmation: "new-secret-1".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let hash = stored_hash(p, &user).await.unwrap();
+        let parsed = argon2::PasswordHash::new(&hash).unwrap();
+        use argon2::PasswordVerifier;
+        assert!(argon2::Argon2::default()
+            .verify_password(b"new-secret-1", &parsed)
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn delete_account_removes_everything_the_user_owns() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let user = fixtures::user(p, None).await;
+        fixtures::subscribe(p, &user, "free", None).await;
+        let group = fixtures::group(p, &user).await;
+        fixtures::channel(p, &user, &group).await;
+        let other = fixtures::user(p, None).await;
+        fixtures::member(p, &group, &other, "editor").await;
+        // An editor's channel in the user's group (v3 adds it under the editor).
+        fixtures::channel(p, &other, &group).await;
+        // The user is also a member of someone else's group.
+        let others_group = fixtures::group(p, &other).await;
+        fixtures::member(p, &others_group, &user, "editor").await;
+        let email = fixtures::email_of(p, &user).await;
+
+        let _ = delete_account(auth_user(&email, &user), State(db.inner_state()))
+            .await
+            .expect("delete succeeds");
+
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM users WHERE id = $1) + (SELECT COUNT(*) FROM groups WHERE user_id = $1)
+                  + (SELECT COUNT(*) FROM channels WHERE user_id = $1) + (SELECT COUNT(*) FROM group_members WHERE user_id = $1)",
+        )
+        .bind(&user)
+        .fetch_one(p)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+        let others: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups WHERE user_id = $1")
+            .bind(&other)
+            .fetch_one(p)
+            .await
+            .unwrap();
+        assert_eq!(others, 1, "other users' groups stay");
+    }
+
+    #[tokio::test]
+    async fn language_never_panics() {
+        let lang = |v: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(v) = v {
+                h.insert("accept-language", v.parse().unwrap());
+            }
+            h
+        };
+        for (header, want) in [
+            (None, "en"),
+            (Some("en"), "en"),
+            (Some("pt-BR,pt;q=0.9,en;q=0.8"), "pt-BR"),
+            (Some("  fr-CA ; q=1"), "fr-CA"),
+            (Some(""), "en"),
+        ] {
+            let Json(v) = get_language(lang(header)).await.unwrap();
+            assert_eq!(v["language"], want, "{header:?}");
+        }
+    }
 }

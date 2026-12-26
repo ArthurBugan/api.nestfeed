@@ -1,13 +1,14 @@
-use axum::{Json, extract::State};
-use serde::Serialize;
+use crate::api::common::middleware::AuthUser;
+use axum::{extract::State, Json};
+use sea_orm::QueryOrder;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use tower_cookies::Cookies;
+use serde::Serialize;
 use tracing::error;
 
 use crate::{
-    InnerState,
-    api::{common::ApiResponse, v1::user::get_user_id_from_token, v3::entities::subscription_plans_users},
+    api::{common::ApiResponse, v3::entities::subscription_plans_users},
     errors::AppError,
+    InnerState,
 };
 
 #[derive(Debug, Serialize)]
@@ -31,52 +32,33 @@ pub struct InvoicesResponse {
     pub items: Vec<InvoiceItem>,
 }
 
-#[tracing::instrument(name = "Get Dodo invoice history", skip(cookies, inner))]
+#[tracing::instrument(name = "Get Dodo invoice history", skip(inner))]
 pub async fn get_invoice_history(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
 ) -> Result<Json<ApiResponse<InvoicesResponse>>, AppError> {
-    let InnerState { sea_db, http_client, .. } = inner;
+    let InnerState {
+        sea_db,
+        http_client,
+        ..
+    } = inner;
 
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
+    let dodo = crate::api::v3::payments::DodoClient::from_env(&http_client)?;
 
-    if auth_token.is_empty() {
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
-    }
-
-    let user_id = get_user_id_from_token(auth_token).await?;
-
-    let dodo_api_key = std::env::var("DODO_API_KEY")
-        .map_err(|_| AppError::BadRequest("DODO_API_KEY not set".to_string()))?;
-
-    let environment = std::env::var("DODO_ENVIRONMENT")
-        .unwrap_or_else(|_| "test_mode".to_string());
-
-    let base_url = match environment.as_str() {
-        "live_mode" => "https://live.dodopayments.com",
-        _ => "https://test.dodopayments.com",
-    };
-
-    let active_sub = subscription_plans_users::Entity::find()
+    // Invoices include past payments: use the latest Dodo customer id on any
+    // subscription, ended or not. (Only "ended_at IS NULL" rows were looked
+    // at, which Dodo subscriptions never are.)
+    let customer_id = subscription_plans_users::Entity::find()
         .filter(subscription_plans_users::Column::UserId.eq(user_id.clone()))
-        .filter(subscription_plans_users::Column::EndedAt.is_null())
+        .filter(subscription_plans_users::Column::ExternalCustomerId.is_not_null())
+        .order_by_desc(subscription_plans_users::Column::StartedAt)
         .one(&sea_db)
-        .await
-        .map_err(AppError::SeaORM)?;
-
-    let customer_id = active_sub
-        .as_ref()
-        .and_then(|s| s.external_customer_id.clone());
+        .await?
+        .and_then(|s| s.external_customer_id);
 
     let items = if let Some(ref cus_id) = customer_id {
-        let response = (&http_client)
-            .get(format!("{}/payments", base_url))
-            .header("Authorization", format!("Bearer {}", dodo_api_key))
-            .header("Content-Type", "application/json")
-            .header("Dodo-Environment", &environment)
+        let response = dodo
+            .request(reqwest::Method::GET, "/payments")
             .query(&[("customer_id", cus_id)])
             .send()
             .await
