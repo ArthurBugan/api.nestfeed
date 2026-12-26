@@ -76,6 +76,63 @@ pub struct PatchChannelsBatchRequest {
     pub channels: Vec<PatchChannelRequest>,
 }
 
+/// One page of a group's channels, for its owner and members.
+#[tracing::instrument(name = "Get channels of a group", skip(inner))]
+pub async fn channels_of_group(
+    AuthUser { user_id, .. }: AuthUser,
+    State(inner): State<InnerState>,
+    Path(group_id): Path<String>,
+    Query(params): Query<ChannelPaginationParams>,
+) -> Result<Json<PaginatedChannelsResponse>, AppError> {
+    let db = &inner.db;
+    require_group_role(db, &group_id, &user_id, GroupRole::Member).await?;
+
+    let page = params.page.unwrap_or(1).max(1);
+    let limit = params.limit.unwrap_or(25).clamp(1, 100);
+    let search = params
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s));
+
+    let data: Vec<ChannelWithGroup> = sqlx::query_as(
+        r#"
+        SELECT c.id, c.user_id, c.group_id, c.name, COALESCE(c.channel_id, '') AS channel_id,
+               c.thumbnail, c.created_at, c.updated_at, g.name AS group_name,
+               g.icon AS group_icon, c.content_type, c.url
+        FROM channels c
+        JOIN groups g ON g.id = c.group_id
+        WHERE c.group_id = $1 AND ($2::text IS NULL OR c.name ILIKE $2)
+        ORDER BY c.created_at DESC
+        LIMIT $3 OFFSET $4
+        "#,
+    )
+    .bind(&group_id)
+    .bind(&search)
+    .bind(limit as i64)
+    .bind(((page - 1) * limit) as i64)
+    .fetch_all(db)
+    .await?;
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM channels WHERE group_id = $1 AND ($2::text IS NULL OR name ILIKE $2)",
+    )
+    .bind(&group_id)
+    .bind(&search)
+    .fetch_one(db)
+    .await?;
+
+    Ok(Json(PaginatedChannelsResponse {
+        data,
+        pagination: PaginationInfo {
+            total,
+            page,
+            limit,
+            total_pages: ((total + limit as i64 - 1) / limit as i64) as i32,
+        },
+    }))
+}
+
 #[tracing::instrument(name = "Get all channels for user", skip(inner))]
 pub async fn all_channels(
     user: AuthUser,

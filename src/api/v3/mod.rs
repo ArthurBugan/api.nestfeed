@@ -26,6 +26,10 @@ pub fn create_v3_router(state: InnerState) -> Router<InnerState> {
         .route("/api/v3/animes", get(animes::all_animes_v3))
         .route("/api/v3/animes/{id}", get(animes::get_anime_v3))
         .route("/api/v3/websites", get(websites::all_websites_v3))
+        .route(
+            "/api/v3/websites/{website_id}",
+            delete(websites::delete_website_v3),
+        )
         .route("/api/v3/groups", get(groups::all_groups_v3))
         .route("/api/v3/groups/shelf", get(groups::get_groupshelf_groups))
         .route(
@@ -58,6 +62,11 @@ pub fn create_v3_router(state: InnerState) -> Router<InnerState> {
         )
         .route("/api/v3/share-links", get(share_links::list_share_links))
         .route("/api/v3/share-links", post(share_links::create_share_link))
+        // The web app's v3 client consumes links here; same handler as v2.
+        .route(
+            "/api/v3/share-links/{link_type}/{link_code}",
+            post(crate::api::v2::share::consume_share_link),
+        )
         .route(
             "/api/v3/share-links/{share_link_id}",
             patch(share_links::update_share_link),

@@ -2,7 +2,7 @@ use crate::api::common::middleware::AuthUser;
 use crate::api::common::page_window;
 use anyhow::Result;
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     Json,
 };
 use sea_orm::{
@@ -130,4 +130,28 @@ pub async fn all_websites_v3(
     let _ = redis_cache.set_json(&cache_key, &response, 300).await;
 
     Ok(Json(response))
+}
+
+/// Deletes one of the user's websites (a channel of type "website").
+#[tracing::instrument(name = "Delete website", skip(inner))]
+pub async fn delete_website_v3(
+    AuthUser { user_id, .. }: AuthUser,
+    State(inner): State<InnerState>,
+    Path(website_id): Path<String>,
+) -> Result<Json<crate::api::common::ApiResponse<String>>, AppError> {
+    let deleted = sqlx::query(
+        "DELETE FROM channels WHERE id = $1 AND user_id = $2 AND content_type = 'website'",
+    )
+    .bind(&website_id)
+    .bind(&user_id)
+    .execute(&inner.db)
+    .await?
+    .rows_affected();
+    if deleted == 0 {
+        return Err(AppError::NotFound("Website not found".to_string()));
+    }
+    inner.redis_cache.invalidate_user(&user_id).await;
+    Ok(Json(crate::api::common::ApiResponse::success(
+        "Website deleted".to_string(),
+    )))
 }

@@ -39,6 +39,10 @@ pub fn create_v2_router(state: InnerState) -> Router<InnerState> {
         )
         .route("/api/v2/channels", get(channels::all_channels))
         .route(
+            "/api/v2/channels/group/{group_id}",
+            get(channels::channels_of_group),
+        )
+        .route(
             "/api/v2/channels/{channel_id}",
             get(channels::get_channel_by_id),
         )
