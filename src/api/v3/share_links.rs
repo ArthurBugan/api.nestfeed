@@ -1,4 +1,5 @@
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::permissions::{require_group_role, GroupRole};
 use anyhow::Result;
 use axum::{
     extract::{Path, Query, State},
@@ -6,8 +7,8 @@ use axum::{
 };
 use chrono::{NaiveDateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, FromQueryResult,
-    JoinType, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, FromQueryResult, JoinType, Order,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -20,14 +21,6 @@ use crate::{
     errors::AppError,
     InnerState,
 };
-
-#[derive(Debug, Clone, Copy)]
-pub enum GroupPermission {
-    Owner,
-    Editor,
-    Admin,
-    Member,
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,16 +192,13 @@ pub async fn create_share_link(
         ..
     } = inner;
 
-    let permission = check_group_permission(&sea_db, &payload.group_id, &user_id).await?;
-
-    match permission {
-        GroupPermission::Owner | GroupPermission::Admin | GroupPermission::Editor => {}
-        GroupPermission::Member => {
-            return Err(AppError::Permission(anyhow::anyhow!(
-                "You do not have permission to create share links in this group"
-            )))
-        }
-    }
+    require_group_role(
+        sea_db.get_postgres_connection_pool(),
+        &payload.group_id,
+        &user_id,
+        GroupRole::Editor,
+    )
+    .await?;
 
     let id = Uuid::new_v4().to_string();
     let created_at = Some(Utc::now().naive_utc());
@@ -378,107 +368,4 @@ pub async fn delete_share_link(
         "Share link {} deleted successfully",
         share_link_id
     ))))
-}
-
-pub async fn check_group_permission(
-    db: &DatabaseConnection,
-    group_id: &str,
-    user_id: &str,
-) -> Result<GroupPermission, AppError> {
-    let is_owner = groups::Entity::find()
-        .filter(groups::Column::Id.eq(group_id))
-        .filter(groups::Column::UserId.eq(user_id))
-        .one(db)
-        .await?
-        .is_some();
-
-    if is_owner {
-        return Ok(GroupPermission::Owner);
-    }
-
-    let is_admin = group_members::Entity::find()
-        .filter(group_members::Column::GroupId.eq(group_id))
-        .filter(group_members::Column::UserId.eq(user_id))
-        .filter(group_members::Column::Role.is_in(["admin"]))
-        .one(db)
-        .await?
-        .is_some();
-
-    if is_admin {
-        return Ok(GroupPermission::Admin);
-    }
-
-    let is_editor = group_members::Entity::find()
-        .filter(group_members::Column::GroupId.eq(group_id))
-        .filter(group_members::Column::UserId.eq(user_id))
-        .filter(group_members::Column::Role.is_in(["editor"]))
-        .one(db)
-        .await?
-        .is_some();
-
-    if is_editor {
-        return Ok(GroupPermission::Editor);
-    }
-
-    let is_member = group_members::Entity::find()
-        .filter(group_members::Column::GroupId.eq(group_id))
-        .filter(group_members::Column::UserId.eq(user_id))
-        .one(db)
-        .await?
-        .is_some();
-
-    if is_member {
-        return Ok(GroupPermission::Member);
-    }
-
-    Err(AppError::Permission(anyhow::anyhow!(
-        "You do not have permission to access this group"
-    )))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::fixtures;
-
-    #[tokio::test]
-    async fn group_permission_resolves_each_role() {
-        let db = crate::test_db!();
-        let p = &db.pool;
-        let owner = fixtures::user(p, None).await;
-        let admin = fixtures::user(p, None).await;
-        let editor = fixtures::user(p, None).await;
-        let viewer = fixtures::user(p, None).await;
-        let group = fixtures::group(p, &owner).await;
-        fixtures::member(p, &group, &admin, "admin").await;
-        fixtures::member(p, &group, &editor, "editor").await;
-        fixtures::member(p, &group, &viewer, "viewer").await;
-
-        let perm = |u: String| {
-            let sea = db.sea.clone();
-            let group = group.clone();
-            async move { check_group_permission(&sea, &group, &u).await }
-        };
-        assert!(matches!(perm(owner).await, Ok(GroupPermission::Owner)));
-        assert!(matches!(perm(admin).await, Ok(GroupPermission::Admin)));
-        assert!(matches!(perm(editor).await, Ok(GroupPermission::Editor)));
-        assert!(matches!(perm(viewer).await, Ok(GroupPermission::Member)));
-    }
-
-    #[tokio::test]
-    async fn strangers_and_unknown_groups_are_denied() {
-        let db = crate::test_db!();
-        let owner = fixtures::user(&db.pool, None).await;
-        let stranger = fixtures::user(&db.pool, None).await;
-        let group = fixtures::group(&db.pool, &owner).await;
-
-        assert!(matches!(
-            check_group_permission(&db.sea, &group, &stranger).await,
-            Err(AppError::Permission(_))
-        ));
-        assert!(matches!(
-            check_group_permission(&db.sea, "no-such-group", &owner).await,
-            Err(AppError::Permission(_))
-        ));
-    }
 }

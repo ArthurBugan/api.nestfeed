@@ -1,4 +1,5 @@
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::permissions::{require_group_role, GroupRole};
 use axum::{
     extract::{Path, State},
     Json,
@@ -60,37 +61,7 @@ pub async fn generate_share_link(
 ) -> Result<Json<ApiResponse<GenerateShareLinkResponse>>, AppError> {
     let InnerState { db, .. } = inner;
 
-    let is_owner_or_admin = match sqlx::query_scalar::<_, bool>(
-        r#"
-        SELECT EXISTS(
-            SELECT 1 FROM groups WHERE id = $1 AND user_id = $2
-            UNION ALL
-            SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2 AND role = 'admin'
-        )
-        "#,
-    )
-    .bind(&payload.group_id)
-    .bind(&user_id)
-    .fetch_one(&db)
-    .await
-    {
-        Ok(exists) => exists,
-        Err(e) => {
-            tracing::error!("Failed to check group ownership or admin role: {:?}", e);
-            return Err(AppError::from(e));
-        }
-    };
-
-    if !is_owner_or_admin {
-        tracing::warn!(
-            "User {} attempted to generate share link for group {} without proper permissions",
-            user_id,
-            payload.group_id
-        );
-        return Err(AppError::Permission(anyhow::anyhow!(
-            "You do not have permission to generate a share link for this group."
-        )));
-    }
+    require_group_role(&db, &payload.group_id, &user_id, GroupRole::Admin).await?;
 
     enforce_group_sharing_allowed(&db, &user_id).await?;
 

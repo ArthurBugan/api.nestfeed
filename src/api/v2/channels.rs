@@ -1,5 +1,6 @@
 use crate::api::common::limits::enforce_channel_addition_limit;
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::permissions::{require_group_role, GroupRole};
 use crate::api::common::utils::timeout_query;
 use crate::api::common::ApiResponse;
 use crate::api::v1::channel::Channel;
@@ -265,11 +266,10 @@ pub async fn patch_channel(
     Path(channel_id): Path<String>,
     Json(payload): Json<PatchChannelRequest>,
 ) -> Result<Json<ApiResponse<ChannelWithGroup>>, AppError> {
-    let InnerState { db, sea_db, .. } = inner;
+    let InnerState { db, .. } = inner;
 
     // The destination group must be one the caller can write to.
-    crate::api::v3::channels::check_group_channel_permission(&sea_db, &payload.group_id, &user_id)
-        .await?;
+    require_group_role(&db, &payload.group_id, &user_id, GroupRole::Editor).await?;
     enforce_channel_addition_limit(&db.clone(), &user_id, &payload.group_id.clone(), 1).await?;
 
     let channel_exists = match sqlx::query_scalar::<_, String>(
@@ -423,51 +423,15 @@ pub async fn patch_channel(
 
         let create_timeout = tokio::time::Duration::from_millis(10000); // 10 seconds timeout for creation
 
-        let authenticated_user_id = user_id.clone();
-        let group_id_from_payload = payload.group_id.clone();
-
-        // 1. Get the actual owner of the group
-        let group_owner_id: String = timeout_query(
+        // The caller is at least an editor (checked above). A channel always
+        // belongs to the group's owner, whoever adds it.
+        let effective_user_id_for_channel_creation: String = timeout_query(
             create_timeout,
             sqlx::query_scalar::<_, String>("SELECT user_id FROM groups WHERE id = $1")
-                .bind(&group_id_from_payload)
+                .bind(&payload.group_id)
                 .fetch_one(&db),
         )
         .await?;
-
-        let mut effective_user_id_for_channel_creation = authenticated_user_id.clone();
-
-        // 2. Check if the authenticated user is an admin/editor of the group
-        let member_role: Option<String> = timeout_query(
-            create_timeout,
-            sqlx::query_scalar::<_, String>(
-                "SELECT role FROM group_members WHERE group_id = $1 AND user_id = $2",
-            )
-            .bind(&group_id_from_payload)
-            .bind(&authenticated_user_id)
-            .fetch_optional(&db),
-        )
-        .await?;
-
-        if let Some(role) = member_role {
-            if role == "admin" || role == "editor" {
-                effective_user_id_for_channel_creation = group_owner_id.clone();
-            } else {
-                // If just a member, they must be the owner to create a channel
-                if authenticated_user_id != group_owner_id {
-                    return Err(AppError::Permission(anyhow::anyhow!(
-                        "You do not have permission to add channels to this group."
-                    )));
-                }
-            }
-        } else {
-            // If not a member at all, they must be the owner to create a channel
-            if authenticated_user_id != group_owner_id {
-                return Err(AppError::Permission(anyhow::anyhow!(
-                    "You do not have permission to add channels to this group."
-                )));
-            }
-        }
 
         let new_channel = timeout_query(create_timeout, sqlx::query_as::<_, Channel>(
                 "INSERT INTO channels (id, user_id, group_id, name, thumbnail, channel_id, new_content, url, content_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *"

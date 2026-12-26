@@ -1,4 +1,5 @@
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::permissions::{require_group_role, GroupRole};
 use anyhow::Result;
 use axum::{
     extract::{Path, Query, State},
@@ -240,26 +241,13 @@ pub async fn create_channel_in_group(
         group_id
     };
 
-    let group = groups::Entity::find()
-        .filter(groups::Column::Id.eq(&target_group_id))
-        .one(&sea_db)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Group {} not found", target_group_id)))?;
-
-    let has_access = group.user_id == user_id || {
-        group_members::Entity::find()
-            .filter(group_members::Column::GroupId.eq(&target_group_id))
-            .filter(group_members::Column::UserId.eq(&user_id))
-            .one(&sea_db)
-            .await?
-            .is_some()
-    };
-
-    if !has_access {
-        return Err(AppError::Permission(anyhow::anyhow!(
-            "You don't have permission to add channels to this group"
-        )));
-    }
+    require_group_role(
+        sea_db.get_postgres_connection_pool(),
+        &target_group_id,
+        &user_id,
+        GroupRole::Editor,
+    )
+    .await?;
 
     let channel_id = format!("{}/{}", user_id, payload.url.clone().unwrap_or_default());
     let now = Utc::now().fixed_offset();
@@ -371,26 +359,13 @@ pub async fn get_group_videos(
 ) -> Result<Json<PaginatedResponse<VideoResponse>>, AppError> {
     let InnerState { sea_db, .. } = inner;
 
-    let group = groups::Entity::find()
-        .filter(groups::Column::Id.eq(&group_id))
-        .one(&sea_db)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Group {} not found", group_id)))?;
-
-    let has_access = group.user_id == user_id || {
-        group_members::Entity::find()
-            .filter(group_members::Column::GroupId.eq(&group_id))
-            .filter(group_members::Column::UserId.eq(&user_id))
-            .one(&sea_db)
-            .await?
-            .is_some()
-    };
-
-    if !has_access {
-        return Err(AppError::Permission(anyhow::anyhow!(
-            "You don't have permission to view videos in this group"
-        )));
-    }
+    require_group_role(
+        sea_db.get_postgres_connection_pool(),
+        &group_id,
+        &user_id,
+        GroupRole::Member,
+    )
+    .await?;
 
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(20).clamp(1, 50);
@@ -493,26 +468,13 @@ pub async fn sync_group_videos(
         ..
     } = inner;
 
-    let group = groups::Entity::find()
-        .filter(groups::Column::Id.eq(&group_id))
-        .one(&sea_db)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Group {} not found", group_id)))?;
-
-    let has_access = group.user_id == user_id || {
-        group_members::Entity::find()
-            .filter(group_members::Column::GroupId.eq(&group_id))
-            .filter(group_members::Column::UserId.eq(&user_id))
-            .one(&sea_db)
-            .await?
-            .is_some()
-    };
-
-    if !has_access {
-        return Err(AppError::Permission(anyhow::anyhow!(
-            "You don't have permission to sync videos in this group"
-        )));
-    }
+    require_group_role(
+        sea_db.get_postgres_connection_pool(),
+        &group_id,
+        &user_id,
+        GroupRole::Member,
+    )
+    .await?;
 
     let session = sqlx::query(
         "SELECT * FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) and provider = 'google'",

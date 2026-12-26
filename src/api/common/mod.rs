@@ -7,6 +7,7 @@ pub mod cache;
 pub mod limits;
 pub mod metrics;
 pub mod middleware;
+pub mod permissions;
 pub mod responses;
 pub mod tracing;
 pub mod utils;

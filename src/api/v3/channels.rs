@@ -1,4 +1,5 @@
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::permissions::{require_group_role, GroupRole};
 use anyhow::Result;
 use axum::{
     extract::{Path, State},
@@ -9,26 +10,19 @@ use std::collections::HashSet;
 use crate::api::common::limits::enforce_channel_addition_limit;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, Iterable, JoinType, QueryFilter, QuerySelect,
-    RelationTrait, Set, TransactionTrait,
+    ColumnTrait, EntityTrait, Iterable, JoinType, QueryFilter, QuerySelect, RelationTrait, Set,
+    TransactionTrait,
 };
 
 use crate::{
     api::{
         common::ApiResponse,
         v2::channels::{ChannelWithGroup, PatchChannelsBatchRequest},
-        v3::entities::{channels, group_members, groups},
+        v3::entities::{channels, groups},
     },
     errors::AppError,
     InnerState,
 };
-
-#[derive(Debug, Clone, Copy)]
-pub enum GroupChannelPermission {
-    Owner,
-    Editor,
-    Admin,
-}
 
 #[tracing::instrument(name = "Patch v3 multiple channels in batch (Optimized)", skip(inner))]
 pub async fn patch_channels_batch(
@@ -46,7 +40,13 @@ pub async fn patch_channels_batch(
 
     let incoming_ids: Vec<String> = payload.channels.iter().map(|c| c.id.clone()).collect();
 
-    check_group_channel_permission(&sea_db, &group_id, &user_id).await?;
+    require_group_role(
+        sea_db.get_postgres_connection_pool(),
+        &group_id,
+        &user_id,
+        GroupRole::Editor,
+    )
+    .await?;
 
     // Channels may be moved into other groups: the caller needs write access
     // to every destination, not just the group in the path.
@@ -57,7 +57,13 @@ pub async fn patch_channels_batch(
         .filter(|g| **g != group_id)
         .collect();
     for destination in destinations {
-        check_group_channel_permission(&sea_db, destination, &user_id).await?;
+        require_group_role(
+            sea_db.get_postgres_connection_pool(),
+            destination,
+            &user_id,
+            GroupRole::Editor,
+        )
+        .await?;
     }
 
     enforce_channel_addition_limit(
@@ -206,41 +212,4 @@ async fn delete_missing_channels_by_group_id_txn(
     }
 
     Ok(())
-}
-
-pub async fn check_group_channel_permission(
-    db: &DatabaseConnection,
-    group_id: &str,
-    user_id: &str,
-) -> Result<GroupChannelPermission, AppError> {
-    // Use a single query with UNION to check all permissions at once
-    let is_owner = groups::Entity::find()
-        .filter(groups::Column::Id.eq(group_id))
-        .filter(groups::Column::UserId.eq(user_id))
-        .one(db)
-        .await?
-        .is_some();
-
-    if is_owner {
-        return Ok(GroupChannelPermission::Owner);
-    }
-
-    // Batch permission check with is_in
-    let member_record = group_members::Entity::find()
-        .filter(group_members::Column::GroupId.eq(group_id))
-        .filter(group_members::Column::UserId.eq(user_id))
-        .filter(group_members::Column::Role.is_in(["editor", "admin"]))
-        .one(db)
-        .await?;
-
-    match member_record {
-        Some(record) => match record.role.as_str() {
-            "editor" => Ok(GroupChannelPermission::Editor),
-            "admin" => Ok(GroupChannelPermission::Admin),
-            _ => Err(AppError::Permission(anyhow::anyhow!("Invalid role"))),
-        },
-        None => Err(AppError::Permission(anyhow::anyhow!(
-            "You do not have permission to manage channels in this group"
-        ))),
-    }
 }
