@@ -40,8 +40,13 @@ cleanup() {
 
 REDIS_PORT="${TEST_REDIS_PORT:-56379}"
 stop_redis() {
-  if [[ -f "$PWD/target/test-pg/redis.pid" ]]; then
-    kill "$(cat "$PWD/target/test-pg/redis.pid")" 2>/dev/null || true
+  local pidfile="$PWD/target/test-pg/redis.pid"
+  if [[ -f "$pidfile" ]]; then
+    local pid
+    pid="$(cat "$pidfile")"
+    kill "$pid" 2>/dev/null || true
+    # Wait for it to exit, so it isn't writing files while they're deleted.
+    for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
   fi
 }
 
