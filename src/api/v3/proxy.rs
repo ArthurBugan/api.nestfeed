@@ -26,7 +26,10 @@ pub struct ChannelMetadata {
 }
 
 const MAX_REDIRECTS: usize = 3;
+/// Most bytes read from a page. Reading normally stops much earlier, at
+/// `</head>`, since every tag we use lives in the head.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const HEAD_END: &[u8] = b"</head>";
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Fetch metadata (title, site name, image) from a public web page.
@@ -41,12 +44,13 @@ pub async fn fetch_url_metadata(
     }
     let (url, html) = fetch_public_page(&url).await?;
     let url = url.to_string();
+    let page = Page::new(html);
 
-    let title: String = extract_meta(&html, "title").unwrap_or_else(|| "Unknown".to_string());
+    let title: String = page.meta("title").unwrap_or_else(|| "Unknown".to_string());
 
-    let name: String = extract_meta(&html, "og:site_name").unwrap_or_else(|| title.clone());
+    let name: String = page.meta("og:site_name").unwrap_or_else(|| title.clone());
 
-    let thumbnail: Option<String> = extract_best_image(&html, &url);
+    let thumbnail: Option<String> = extract_best_image(&page, &url);
 
     let id = create_id_from_url(&url);
 
@@ -75,10 +79,28 @@ fn get_base_url(url: &str) -> String {
     url.to_string()
 }
 
-fn extract_meta(html: &str, name: &str) -> Option<String> {
-    // ASCII lowercasing keeps byte offsets identical, so positions found in
-    // `lower` can slice the original `html` (preserving the value's case).
-    let lower = html.to_ascii_lowercase();
+/// A fetched page with its ASCII-lowercased copy, made once and shared by
+/// every metadata lookup.
+struct Page {
+    html: String,
+    lower: String,
+}
+
+impl Page {
+    fn new(html: String) -> Self {
+        let lower = html.to_ascii_lowercase();
+        Self { html, lower }
+    }
+
+    fn meta(&self, name: &str) -> Option<String> {
+        extract_meta(&self.html, &self.lower, name)
+    }
+}
+
+/// `lower` must be `html.to_ascii_lowercase()`: ASCII lowercasing keeps byte
+/// offsets identical, so positions found in `lower` can slice the original
+/// `html` (preserving the value's case).
+fn extract_meta(html: &str, lower: &str, name: &str) -> Option<String> {
     let search = name.to_ascii_lowercase();
 
     if search == "title" {
@@ -139,7 +161,7 @@ fn create_id_from_url(url: &str) -> String {
     format!("{:x}", hasher.finish())
 }
 
-fn extract_best_image(html: &str, url: &str) -> Option<String> {
+fn extract_best_image(page: &Page, url: &str) -> Option<String> {
     let base = get_base_url(url);
 
     let image_meta_tags = vec![
@@ -150,7 +172,7 @@ fn extract_best_image(html: &str, url: &str) -> Option<String> {
     ];
 
     for tag in image_meta_tags {
-        if let Some(img) = extract_meta(html, tag) {
+        if let Some(img) = page.meta(tag) {
             if !img.is_empty() {
                 let resolved = resolve_url(&base, &img);
                 return Some(resolved);
@@ -226,8 +248,19 @@ async fn resolve_public(url: &url::Url) -> Result<SocketAddr, AppError> {
 }
 
 /// GETs a public page, following up to `MAX_REDIRECTS` redirects (each one
-/// re-checked), pinning the connection to the vetted IP and capping the body.
+/// re-checked), pinning the connection to the vetted IP and reading only the
+/// page's head (see `read_head`).
 async fn fetch_public_page(start: &str) -> Result<(url::Url, String), AppError> {
+    fetch_page(start, |url| async move { resolve_public(&url).await }).await
+}
+
+/// `fetch_public_page` with the address check passed in, so tests can reach
+/// a local server. Production code always passes `resolve_public`.
+async fn fetch_page<R, F>(start: &str, resolve: R) -> Result<(url::Url, String), AppError>
+where
+    R: Fn(url::Url) -> F,
+    F: std::future::Future<Output = Result<SocketAddr, AppError>>,
+{
     let external = |e: reqwest::Error| {
         AppError::ExternalService(anyhow::anyhow!("Failed to fetch URL: {}", e))
     };
@@ -235,7 +268,7 @@ async fn fetch_public_page(start: &str) -> Result<(url::Url, String), AppError> 
         url::Url::parse(start).map_err(|_| AppError::BadRequest("Invalid URL".to_string()))?;
 
     for _ in 0..=MAX_REDIRECTS {
-        let addr = resolve_public(&url).await?;
+        let addr = resolve(url.clone()).await?;
         let host = url.host_str().unwrap_or_default().to_string();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -259,19 +292,42 @@ async fn fetch_public_page(start: &str) -> Result<(url::Url, String), AppError> 
             continue;
         }
 
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(external)? {
-            body.extend_from_slice(&chunk);
-            if body.len() >= MAX_BODY_BYTES {
-                body.truncate(MAX_BODY_BYTES);
-                break;
-            }
-        }
+        let body = read_head(&mut response).await.map_err(external)?;
         return Ok((url, String::from_utf8_lossy(&body).into_owned()));
     }
     Err(AppError::ExternalService(anyhow::anyhow!(
         "Too many redirects"
     )))
+}
+
+/// Streams the body until `</head>` has arrived or `MAX_BODY_BYTES` were
+/// read, then drops the connection: the title and meta tags are in the head,
+/// so the rest of the page is never downloaded. If the transfer fails or
+/// times out after some bytes arrived, what arrived is used.
+async fn read_head(response: &mut reqwest::Response) -> Result<Vec<u8>, reqwest::Error> {
+    let mut body = Vec::new();
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(e) if !body.is_empty() => {
+                tracing::debug!(error = %e, bytes = body.len(), "page body ended early");
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        // Re-scan the tail of what we had, in case `</head>` spans chunks.
+        let scan_from = body.len().saturating_sub(HEAD_END.len() - 1);
+        let take = chunk.len().min(MAX_BODY_BYTES - body.len());
+        body.extend_from_slice(&chunk[..take]);
+        let head_done = body[scan_from..]
+            .windows(HEAD_END.len())
+            .any(|w| w.eq_ignore_ascii_case(HEAD_END));
+        if head_done || body.len() >= MAX_BODY_BYTES {
+            break;
+        }
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -321,22 +377,170 @@ mod tests {
         let html = r#"<html><head><title>Café Ñandú</title>
             <meta property="og:image" content="https://cdn.example.com/Img/Logo.PNG">
             <meta name="og:site_name" content="MySite"></head></html>"#;
-        assert_eq!(extract_meta(html, "title").as_deref(), Some("Café Ñandú"));
+        let page = Page::new(html.to_string());
+        assert_eq!(page.meta("title").as_deref(), Some("Café Ñandú"));
         assert_eq!(
-            extract_meta(html, "og:image").as_deref(),
+            page.meta("og:image").as_deref(),
             Some("https://cdn.example.com/Img/Logo.PNG")
         );
-        assert_eq!(
-            extract_meta(html, "og:site_name").as_deref(),
-            Some("MySite")
-        );
+        assert_eq!(page.meta("og:site_name").as_deref(), Some("MySite"));
     }
 
     #[test]
     fn title_with_attributes() {
         assert_eq!(
-            extract_meta(r#"<title data-x="1">Hello</title>"#, "title").as_deref(),
+            Page::new(r#"<title data-x="1">Hello</title>"#.to_string())
+                .meta("title")
+                .as_deref(),
             Some("Hello")
         );
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A one-route HTTP server on 127.0.0.1 that sends `head`, then filler
+    /// bytes in `chunk`-sized writes every `every` until `total` bytes were
+    /// sent or the client hangs up. Returns its URL and a counter of bytes
+    /// written to the socket.
+    async fn page_server(
+        head: &'static str,
+        total: usize,
+        chunk: usize,
+        every: Duration,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = sent.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.set_nodelay(true).unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                request.extend_from_slice(&buf[..n]);
+            }
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {total}\r\n\r\n"
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            for piece in head.as_bytes().chunks(chunk) {
+                socket.write_all(piece).await.unwrap();
+                counter.fetch_add(piece.len(), Ordering::SeqCst);
+                if !every.is_zero() {
+                    tokio::time::sleep(every).await;
+                }
+            }
+            let filler = vec![b'a'; chunk];
+            let mut left = total - head.len();
+            while left > 0 {
+                let n = left.min(chunk);
+                if socket.write_all(&filler[..n]).await.is_err() {
+                    return;
+                }
+                counter.fetch_add(n, Ordering::SeqCst);
+                left -= n;
+                if !every.is_zero() {
+                    tokio::time::sleep(every).await;
+                }
+            }
+        });
+        (format!("http://{addr}/"), sent)
+    }
+
+    async fn fetch_local(url: &str) -> (url::Url, String) {
+        fetch_page(url, |u| async move {
+            Ok(SocketAddr::new(
+                "127.0.0.1".parse().unwrap(),
+                u.port().unwrap(),
+            ))
+        })
+        .await
+        .unwrap()
+    }
+
+    const HEAD: &str = "<html><HEAD><title>Big</title>\
+        <meta property='og:image' content='/i.png'></HEAD><body>";
+
+    #[tokio::test]
+    async fn a_huge_page_is_read_only_up_to_its_head() {
+        let total = 100 * 1024 * 1024;
+        let (url, sent) = page_server(HEAD, total, 64 * 1024, Duration::ZERO).await;
+        let started = Instant::now();
+        let (_, html) = fetch_local(&url).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(html.len() <= MAX_BODY_BYTES, "kept {} bytes", html.len());
+        assert_eq!(Page::new(html).meta("title").as_deref(), Some("Big"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(
+            sent < 16 * 1024 * 1024,
+            "server sent {sent} of {total} bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_huge_page_without_a_head_end_stops_at_the_cap() {
+        let total = 100 * 1024 * 1024;
+        let (url, sent) =
+            page_server("<html><title>No end", total, 64 * 1024, Duration::ZERO).await;
+        let started = Instant::now();
+        let (_, html) = fetch_local(&url).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(html.len(), MAX_BODY_BYTES);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(
+            sent < 16 * 1024 * 1024,
+            "server sent {sent} of {total} bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_page_returns_once_its_head_arrives() {
+        // 300 KB at 20 KB/s would take 15 s, past FETCH_TIMEOUT.
+        let (url, _) = page_server(HEAD, 300 * 1024, 2 * 1024, Duration::from_millis(100)).await;
+        let started = Instant::now();
+        let (_, html) = fetch_local(&url).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        let page = Page::new(html);
+        assert_eq!(page.meta("title").as_deref(), Some("Big"));
+        assert_eq!(page.meta("og:image").as_deref(), Some("/i.png"));
+    }
+
+    #[tokio::test]
+    async fn head_end_split_across_chunks_is_found() {
+        // 3-byte writes split `</HEAD>` across reads.
+        let (url, _) = page_server(
+            "<html><title>T</title></HEAD>",
+            64 * 1024,
+            3,
+            Duration::from_millis(5),
+        )
+        .await;
+        let started = Instant::now();
+        let (_, html) = fetch_local(&url).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(html.len() < 64, "kept {} bytes", html.len());
     }
 }

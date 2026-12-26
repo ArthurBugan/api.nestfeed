@@ -4,6 +4,7 @@ use oauth2::{
     EndpointSet, RedirectUrl, Scope, TokenUrl,
 };
 use std::sync::OnceLock;
+use std::time::Duration;
 
 /// An OAuth client with its authorization and token endpoints configured.
 pub type BasicClient = oauth2::basic::BasicClient<
@@ -14,17 +15,29 @@ pub type BasicClient = oauth2::basic::BasicClient<
     EndpointSet,
 >;
 
+/// Connect timeout for OAuth token requests.
+pub(crate) const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Whole-request timeout for OAuth token requests. Token endpoints answer in
+/// well under a second; token exchange and refresh run inside user requests
+/// (login callbacks, video sync, YouTube import), so a stalled provider must
+/// fail them instead of holding them open indefinitely.
+pub(crate) const OAUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// HTTP client for OAuth token requests. Redirects are disabled, as the
 /// oauth2 crate requires, so a token endpoint can't bounce the request
 /// (and the client secret) somewhere else.
 pub fn oauth_http_client() -> &'static oauth2::reqwest::Client {
     static CLIENT: OnceLock<oauth2::reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        oauth2::reqwest::ClientBuilder::new()
-            .redirect(oauth2::reqwest::redirect::Policy::none())
-            .build()
-            .expect("build OAuth HTTP client")
-    })
+    CLIENT.get_or_init(|| build_oauth_http_client(OAUTH_CONNECT_TIMEOUT, OAUTH_TIMEOUT))
+}
+
+fn build_oauth_http_client(connect: Duration, total: Duration) -> oauth2::reqwest::Client {
+    oauth2::reqwest::ClientBuilder::new()
+        .redirect(oauth2::reqwest::redirect::Policy::none())
+        .connect_timeout(connect)
+        .timeout(total)
+        .build()
+        .expect("build OAuth HTTP client")
 }
 
 fn build_client(
@@ -716,5 +729,48 @@ mod callback_tests {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"
         )));
         assert!(!is_mobile_browser(&axum::http::HeaderMap::new()));
+    }
+
+    /// A token endpoint that accepts the connection and never answers.
+    async fn hanging_endpoint() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        (format!("http://{addr}/token"), task)
+    }
+
+    #[tokio::test]
+    async fn token_refresh_against_a_hanging_endpoint_times_out() {
+        use oauth2::RefreshToken;
+        let (token_url, server) = hanging_endpoint().await;
+        let client = build_client(
+            "id".into(),
+            "secret".into(),
+            "http://127.0.0.1:1/auth",
+            &token_url,
+            "http://127.0.0.1:1/cb".into(),
+        );
+        let http = build_oauth_http_client(Duration::from_millis(200), Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client
+                .exchange_refresh_token(&RefreshToken::new("r".into()))
+                .request_async(&http),
+        )
+        .await
+        .expect("the client's own timeout must end the request");
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }
