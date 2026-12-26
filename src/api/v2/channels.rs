@@ -81,21 +81,26 @@ pub async fn all_channels(
     State(inner): State<InnerState>,
     Query(params): Query<ChannelPaginationParams>,
 ) -> Result<Json<PaginatedChannelsResponse>, AppError> {
-
     let user_id = user.user_id.clone();
     let fetch_channels_timeout = tokio::time::Duration::from_millis(10000);
     let InnerState { db, .. } = inner.clone();
-
-
 
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(25).clamp(1, 100); // Cap at 100 items per page
     let offset = (page - 1) * limit;
 
     let redis_cache = &inner.redis_cache;
-    let cache_key = redis_cache.user_key(&user_id, &format!("channels:{}:{}:{}", page,
-        limit,
-        params.search.clone().unwrap_or_default())).await;
+    let cache_key = redis_cache
+        .user_key(
+            &user_id,
+            &format!(
+                "channels:{}:{}:{}",
+                page,
+                limit,
+                params.search.clone().unwrap_or_default()
+            ),
+        )
+        .await;
 
     if let Ok(Some(cached_response)) = redis_cache
         .get_json::<PaginatedChannelsResponse>(&cache_key)
@@ -114,7 +119,11 @@ pub async fn all_channels(
     );
 
     // Optimized single query with CTEs
-    let search = params.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let search = params
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let query = if search.is_some() {
         r#"
             WITH user_channels AS (
@@ -159,50 +168,25 @@ pub async fn all_channels(
 
     let search_pattern = search.map(|s| format!("%{s}%"));
 
-    let channels = match tokio::time::timeout(
-        fetch_channels_timeout,
-        async {
-            if let Some(ref pattern) = search_pattern {
-                sqlx::query_as::<_, ChannelWithGroup>(query)
-                    .bind(&user_id)
-                    .bind(pattern)
-                    .bind(limit)
-                    .bind(offset)
-                    .fetch_all(&db)
-                    .await
-            } else {
-                sqlx::query_as::<_, ChannelWithGroup>(query)
-                    .bind(&user_id)
-                    .bind(limit)
-                    .bind(offset)
-                    .fetch_all(&db)
-                    .await
-            }
+    let channels = timeout_query(fetch_channels_timeout, async {
+        if let Some(ref pattern) = search_pattern {
+            sqlx::query_as::<_, ChannelWithGroup>(query)
+                .bind(&user_id)
+                .bind(pattern)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&db)
+                .await
+        } else {
+            sqlx::query_as::<_, ChannelWithGroup>(query)
+                .bind(&user_id)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&db)
+                .await
         }
-    )
-    .await
-    {
-        Ok(Ok(channels)) => {
-            channels
-        }
-        Ok(Err(e)) => {
-            tracing::error!(
-                "all_channels: Database error while fetching channels: {:?}",
-                e
-            );
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!(
-                "all_channels: Timeout while fetching channels: {:?}",
-                elapsed
-            );
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                fetch_channels_timeout
-            )));
-        }
-    };
+    })
+    .await?;
 
     let count_query = if search_pattern.is_some() {
         r#"
@@ -229,44 +213,21 @@ pub async fn all_channels(
         "#
     };
 
-    let total_count = match tokio::time::timeout(
-        fetch_channels_timeout,
-        async {
-            if let Some(ref pattern) = search_pattern {
-                sqlx::query_scalar::<_, i64>(count_query)
-                    .bind(&user_id)
-                    .bind(pattern)
-                    .fetch_one(&db)
-                    .await
-            } else {
-                sqlx::query_scalar::<_, i64>(count_query)
-                    .bind(&user_id)
-                    .fetch_one(&db)
-                    .await
-            }
+    let total_count = timeout_query(fetch_channels_timeout, async {
+        if let Some(ref pattern) = search_pattern {
+            sqlx::query_scalar::<_, i64>(count_query)
+                .bind(&user_id)
+                .bind(pattern)
+                .fetch_one(&db)
+                .await
+        } else {
+            sqlx::query_scalar::<_, i64>(count_query)
+                .bind(&user_id)
+                .fetch_one(&db)
+                .await
         }
-    )
-    .await
-    {
-        Ok(Ok(count)) => count,
-        Ok(Err(e)) => {
-            tracing::error!(
-                "all_channels: Database error while counting channels: {:?}",
-                e
-            );
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!(
-                "all_channels: Timeout while counting channels: {:?}",
-                elapsed
-            );
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database count timeout after {:?}",
-                fetch_channels_timeout
-            )));
-        }
-    };
+    })
+    .await?;
 
     let inner_for_sync = inner.clone();
     let user_for_sync = user.clone();
@@ -306,29 +267,30 @@ pub async fn patch_channel(
 ) -> Result<Json<ApiResponse<ChannelWithGroup>>, AppError> {
     let InnerState { db, sea_db, .. } = inner;
 
-
     // The destination group must be one the caller can write to.
-    crate::api::v3::channels::check_group_channel_permission(&sea_db, &payload.group_id, &user_id).await?;
+    crate::api::v3::channels::check_group_channel_permission(&sea_db, &payload.group_id, &user_id)
+        .await?;
     enforce_channel_addition_limit(&db.clone(), &user_id, &payload.group_id.clone(), 1).await?;
 
-    let channel_exists =
-        match sqlx::query_scalar::<_, String>("SELECT id FROM channels WHERE id = $1 and user_id = $2")
-            .bind(&channel_id)
-            .bind(&user_id)
-            .fetch_optional(&db)
-            .await
-        {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(e) => {
-                tracing::error!(
-                    "patch_channel: Database error while checking channel existence {}: {:?}",
-                    channel_id,
-                    e
-                );
-                return Err(AppError::from(e));
-            }
-        };
+    let channel_exists = match sqlx::query_scalar::<_, String>(
+        "SELECT id FROM channels WHERE id = $1 and user_id = $2",
+    )
+    .bind(&channel_id)
+    .bind(&user_id)
+    .fetch_optional(&db)
+    .await
+    {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => {
+            tracing::error!(
+                "patch_channel: Database error while checking channel existence {}: {:?}",
+                channel_id,
+                e
+            );
+            return Err(AppError::from(e));
+        }
+    };
 
     let updated_channel = if channel_exists {
         // If channel exists, verify user ownership/permissions before updating
@@ -465,32 +427,18 @@ pub async fn patch_channel(
         let group_id_from_payload = payload.group_id.clone();
 
         // 1. Get the actual owner of the group
-        let group_owner_id: String = match tokio::time::timeout(
+        let group_owner_id: String = timeout_query(
             create_timeout,
             sqlx::query_scalar::<_, String>("SELECT user_id FROM groups WHERE id = $1")
                 .bind(&group_id_from_payload)
                 .fetch_one(&db),
         )
-        .await
-        {
-            Ok(Ok(owner_id)) => owner_id,
-            Ok(Err(e)) => {
-                tracing::error!(
-                    "patch_channel: Database error fetching group owner: {:?}",
-                    e
-                );
-                return Err(AppError::Database(anyhow::Error::from(e)));
-            }
-            Err(elapsed) => {
-                tracing::error!("patch_channel: Timeout fetching group owner: {:?}", elapsed);
-                return Err(AppError::Timeout(elapsed));
-            }
-        };
+        .await?;
 
         let mut effective_user_id_for_channel_creation = authenticated_user_id.clone();
 
         // 2. Check if the authenticated user is an admin/editor of the group
-        let member_role: Option<String> = match tokio::time::timeout(
+        let member_role: Option<String> = timeout_query(
             create_timeout,
             sqlx::query_scalar::<_, String>(
                 "SELECT role FROM group_members WHERE group_id = $1 AND user_id = $2",
@@ -499,24 +447,7 @@ pub async fn patch_channel(
             .bind(&authenticated_user_id)
             .fetch_optional(&db),
         )
-        .await
-        {
-            Ok(Ok(role_opt)) => role_opt,
-            Ok(Err(e)) => {
-                tracing::error!(
-                    "create_channel: Database error fetching group member role: {:?}",
-                    e
-                );
-                return Err(AppError::Database(anyhow::Error::from(e)));
-            }
-            Err(elapsed) => {
-                tracing::error!(
-                    "create_channel: Timeout fetching group member role: {:?}",
-                    elapsed
-                );
-                return Err(AppError::Timeout(elapsed));
-            }
-        };
+        .await?;
 
         if let Some(role) = member_role {
             if role == "admin" || role == "editor" {
@@ -538,9 +469,7 @@ pub async fn patch_channel(
             }
         }
 
-        let new_channel = match tokio::time::timeout(
-            create_timeout,
-            sqlx::query_as::<_, Channel>(
+        let new_channel = timeout_query(create_timeout, sqlx::query_as::<_, Channel>(
                 "INSERT INTO channels (id, user_id, group_id, name, thumbnail, channel_id, new_content, url, content_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *"
             )
             .bind(&channel_id)
@@ -552,31 +481,7 @@ pub async fn patch_channel(
             .bind(false)
             .bind(cleaned_url)
             .bind(payload.content_type)
-            .fetch_one(&db),
-        )
-        .await
-        {
-            Ok(Ok(channel)) => {
-                channel
-            }
-            Ok(Err(e)) => {
-                tracing::error!(
-                    "patch_channel: Database error while creating channel: {:?}",
-                    e
-                );
-                return Err(AppError::from(e));
-            }
-            Err(elapsed) => {
-                tracing::error!(
-                    "patch_channel: Timeout while creating channel: {:?}",
-                    elapsed
-                );
-                return Err(AppError::Database(anyhow::anyhow!(
-                    "Database query timeout after {:?}",
-                    create_timeout
-                )));
-            }
-        };
+            .fetch_one(&db)).await?;
 
         // After successful insertion, fetch the channel with group info
         let fetched_channel = sqlx::query_as::<_, ChannelWithGroup>(
@@ -613,7 +518,10 @@ pub async fn all_channels_by_group_id(
         group_id
     );
 
-    let cache_key = inner.redis_cache.user_key(&user_id, &format!("group:{}:channels", group_id)).await;
+    let cache_key = inner
+        .redis_cache
+        .user_key(&user_id, &format!("group:{}:channels", group_id))
+        .await;
     if let Ok(Some(cached_response)) = inner
         .redis_cache
         .get_json::<Vec<ChannelWithGroup>>(&cache_key)
@@ -622,41 +530,12 @@ pub async fn all_channels_by_group_id(
         return Ok(cached_response);
     }
 
-    let channels = match tokio::time::timeout(
-        fetch_channels_timeout,
-        sqlx::query_as::<_, ChannelWithGroup>(
+    let channels = timeout_query(fetch_channels_timeout, sqlx::query_as::<_, ChannelWithGroup>(
             "SELECT c.*, g.name as group_name, g.icon as group_icon FROM channels c INNER JOIN users u ON u.id = c.user_id LEFT JOIN groups g ON g.id = c.group_id LEFT JOIN group_members gm ON g.id = gm.group_id WHERE (g.user_id = $1 OR gm.user_id = $1) AND c.group_id = $2 ORDER BY c.created_at DESC"
         )
         .bind(&user_id)
         .bind(&group_id)
-        .fetch_all(&db),
-    )
-    .await
-    {
-        Ok(Ok(channels)) => {
-            channels
-        }
-        Ok(Err(e)) => {
-            tracing::error!(
-                "all_channels_by_group_id: Database error while fetching channels for group {}: {:?}",
-                group_id,
-                e
-            );
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!(
-                "all_channels_by_group_id: Timeout while fetching channels for group {}: {:?}",
-                group_id,
-                elapsed
-            );
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?} for group {}",
-                fetch_channels_timeout,
-                group_id
-            )));
-        }
-    };
+        .fetch_all(&db)).await?;
 
     if !channels.is_empty() {
         if let Err(e) = inner.redis_cache.set_json(&cache_key, &channels, 300).await {
@@ -672,12 +551,13 @@ pub async fn get_channel_by_id(
     State(inner): State<InnerState>,
     Path(channel_id): Path<String>,
 ) -> Result<Json<ApiResponse<ChannelWithGroup>>, AppError> {
-
     let fetch_channel_timeout = tokio::time::Duration::from_millis(5000); // 5 seconds timeout
     let InnerState { db, .. } = inner;
 
-
-    let cache_key = inner.redis_cache.user_key(&user_id, &format!("channel:{}", channel_id)).await;
+    let cache_key = inner
+        .redis_cache
+        .user_key(&user_id, &format!("channel:{}", channel_id))
+        .await;
     if let Ok(Some(cached_response)) = inner
         .redis_cache
         .get_json::<ChannelWithGroup>(&cache_key)
@@ -686,7 +566,7 @@ pub async fn get_channel_by_id(
         return Ok(Json(ApiResponse::success(cached_response)));
     }
 
-    let channel = match tokio::time::timeout(
+    let channel = match timeout_query(
         fetch_channel_timeout,
         sqlx::query_as::<_, ChannelWithGroup>(
             "SELECT c.*, g.name as group_name, g.icon as group_icon
@@ -699,12 +579,10 @@ pub async fn get_channel_by_id(
         .bind(&user_id)
         .fetch_optional(&db),
     )
-    .await
+    .await?
     {
-        Ok(Ok(Some(channel))) => {
-            channel
-        }
-        Ok(Ok(None)) => {
+        Some(channel) => channel,
+        None => {
             tracing::warn!(
                 "get_channel_by_id: Channel {} not found for user {}",
                 channel_id,
@@ -713,25 +591,6 @@ pub async fn get_channel_by_id(
             return Err(AppError::NotFound(format!(
                 "Channel {} not found",
                 channel_id
-            )));
-        }
-        Ok(Err(e)) => {
-            tracing::error!(
-                "get_channel_by_id: Database error while fetching channel {}: {:?}",
-                channel_id,
-                e
-            );
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!(
-                "get_channel_by_id: Timeout while fetching channel {}: {:?}",
-                channel_id,
-                elapsed
-            );
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                fetch_channel_timeout
             )));
         }
     };
@@ -748,10 +607,10 @@ pub async fn delete_channel(
     State(inner): State<InnerState>,
     Path(channel_id): Path<String>,
 ) -> Result<Json<ApiResponse<String>>, Json<ApiResponse<String>>> {
-
     let delete_channel_timeout = tokio::time::Duration::from_millis(5000); // 5 seconds timeout
-    let InnerState { db, redis_cache, .. } = inner;
-
+    let InnerState {
+        db, redis_cache, ..
+    } = inner;
 
     let result: Result<ApiResponse<String>, ApiResponse<String>> = match tokio::time::timeout(
         delete_channel_timeout,

@@ -1,12 +1,11 @@
-use time::OffsetDateTime;
 use cookie::{Cookie, SameSite};
+use time::OffsetDateTime;
 use tower_cookies::Cookies;
 
 use crate::errors::AppError;
 use sqlx::PgPool;
 
 pub fn setup_auth_cookie(token: &str, domain: &str, cookies: &Cookies) {
-
     let mut cookie = Cookie::new("auth-token", token.to_string());
 
     // Check if we're in development mode
@@ -41,17 +40,15 @@ pub fn setup_auth_cookie(token: &str, domain: &str, cookies: &Cookies) {
     cookies.add(cookie);
 }
 
+/// Runs a query with a deadline: a timeout answers 504, a database error
+/// maps through `AppError::from` (so a missing row is a 404).
 pub async fn timeout_query<T, F>(duration: std::time::Duration, fut: F) -> Result<T, AppError>
 where
     F: std::future::Future<Output = Result<T, sqlx::Error>>,
 {
     match tokio::time::timeout(duration, fut).await {
-        Ok(Ok(res)) => Ok(res),
-        Ok(Err(e)) => Err(AppError::from(e)),
-        Err(_) => Err(AppError::Database(anyhow::anyhow!(
-            "Query timeout after {:?}",
-            duration
-        ))),
+        Ok(result) => result.map_err(AppError::from),
+        Err(elapsed) => Err(AppError::Timeout(elapsed)),
     }
 }
 
@@ -156,9 +153,17 @@ mod tests {
     #[tokio::test]
     async fn timeout_query_maps_outcomes() {
         let ok: Result<i32, sqlx::Error> = Ok(7);
-        assert_eq!(timeout_query(Duration::from_secs(1), async { ok }).await.unwrap(), 7);
+        assert_eq!(
+            timeout_query(Duration::from_secs(1), async { ok })
+                .await
+                .unwrap(),
+            7
+        );
 
-        let missing = timeout_query::<i32, _>(Duration::from_secs(1), async { Err(sqlx::Error::RowNotFound) }).await;
+        let missing = timeout_query::<i32, _>(Duration::from_secs(1), async {
+            Err(sqlx::Error::RowNotFound)
+        })
+        .await;
         assert!(matches!(missing, Err(AppError::NotFound(_))));
 
         let slow = timeout_query::<i32, _>(Duration::from_millis(10), async {
@@ -166,7 +171,10 @@ mod tests {
             Ok(1)
         })
         .await;
-        assert!(matches!(slow, Err(AppError::Database(_))));
+        assert!(
+            matches!(slow, Err(AppError::Timeout(_))),
+            "timeouts answer 504"
+        );
     }
 
     #[tokio::test]
@@ -192,9 +200,21 @@ mod tests {
             (&stranger, false, false, false),
         ];
         for (user, oa, ea, eo) in cases {
-            assert_eq!(is_owner_or_admin(p, &group, user).await.unwrap(), oa, "owner_or_admin {user}");
-            assert_eq!(is_editor_or_admin(p, &group, user).await.unwrap(), ea, "editor_or_admin {user}");
-            assert_eq!(is_editor_or_owner(p, &group, user).await.unwrap(), eo, "editor_or_owner {user}");
+            assert_eq!(
+                is_owner_or_admin(p, &group, user).await.unwrap(),
+                oa,
+                "owner_or_admin {user}"
+            );
+            assert_eq!(
+                is_editor_or_admin(p, &group, user).await.unwrap(),
+                ea,
+                "editor_or_admin {user}"
+            );
+            assert_eq!(
+                is_editor_or_owner(p, &group, user).await.unwrap(),
+                eo,
+                "editor_or_owner {user}"
+            );
         }
     }
 

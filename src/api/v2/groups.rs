@@ -1,5 +1,7 @@
-use crate::api::common::{PaginatedResponse, PaginationParams};
+use crate::api::common::limits::enforce_group_creation_limit;
 use crate::api::common::middleware::AuthUser;
+use crate::api::common::utils::timeout_query;
+use crate::api::common::{PaginatedResponse, PaginationParams};
 use crate::errors::AppError;
 use anyhow::Result;
 use axum::extract::{Path, Query, State};
@@ -8,7 +10,6 @@ use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
-use crate::api::common::limits::enforce_group_creation_limit;
 
 use crate::api::v2::channels::{all_channels_by_group_id, ChannelWithGroup};
 use crate::InnerState;
@@ -94,11 +95,12 @@ pub async fn bulk_update_display_order(
     State(inner): State<InnerState>,
     Json(payload): Json<BulkUpdateDisplayOrderRequest>,
 ) -> Result<Json<UpdateDisplayOrderResponse>, AppError> {
-    let InnerState { db, redis_cache, .. } = inner;
-    
-    
+    let InnerState {
+        db, redis_cache, ..
+    } = inner;
+
     let mut tx = db.begin().await?;
-    
+
     for order in payload.orders {
         sqlx::query("UPDATE groups SET display_order = $1, updated_at = NOW() WHERE id = $2 AND user_id = $3")
             .bind(order.display_order)
@@ -107,11 +109,11 @@ pub async fn bulk_update_display_order(
             .execute(&mut *tx)
             .await?;
     }
-    
+
     tx.commit().await?;
-    
+
     redis_cache.invalidate_user(&user_id).await;
-    
+
     Ok(Json(UpdateDisplayOrderResponse {
         success: true,
         message: "Display orders updated successfully".to_string(),
@@ -134,21 +136,15 @@ pub async fn all_groups(
     crate::api::v3::groups::all_groups_v3(user, State(inner), Query(params)).await
 }
 
-#[tracing::instrument(
-    name = "Update group display order (gap-based)",
-    skip(inner, payload)
-)]
+#[tracing::instrument(name = "Update group display order (gap-based)", skip(inner, payload))]
 pub async fn update_display_order(
     AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
     Json(payload): Json<UpdateDisplayOrderRequest>,
 ) -> Result<Json<UpdateDisplayOrderResponse>, AppError> {
-
     let InnerState { db, .. } = inner;
     let update_timeout = tokio::time::Duration::from_millis(5000);
-
-
 
     let verify_query = r#"
         SELECT g.id, g.display_order, g.nesting_level
@@ -156,17 +152,17 @@ pub async fn update_display_order(
         WHERE g.id = $1 AND g.user_id = $2
     "#;
 
-    let (_, nesting_level) = match tokio::time::timeout(
+    let (_, nesting_level) = match timeout_query(
         update_timeout,
         sqlx::query_as::<_, (String, f64, i32)>(verify_query)
             .bind(&group_id)
             .bind(&user_id)
             .fetch_optional(&db),
     )
-    .await
+    .await?
     {
-        Ok(Ok(Some((_, display_order, nesting_level)))) => (display_order, nesting_level),
-        Ok(Ok(None)) => {
+        Some((_, display_order, nesting_level)) => (display_order, nesting_level),
+        None => {
             tracing::warn!(
                 "Group {} not found or user {} does not own it",
                 group_id,
@@ -175,17 +171,6 @@ pub async fn update_display_order(
             return Err(AppError::NotFound(format!(
                 "Group '{}' not found",
                 group_id
-            )));
-        }
-        Ok(Err(e)) => {
-            tracing::error!("Database error while verifying group ownership: {:?}", e);
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while verifying group ownership: {:?}", elapsed);
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                update_timeout
             )));
         }
     };
@@ -198,28 +183,14 @@ pub async fn update_display_order(
         ORDER BY display_order ASC
     "#;
 
-    let all_orders = match tokio::time::timeout(
+    let all_orders = timeout_query(
         update_timeout,
         sqlx::query_scalar::<_, f64>(neighbors_query)
             .bind(&user_id)
             .bind(nesting_level)
             .fetch_all(&db),
     )
-    .await
-    {
-        Ok(Ok(orders)) => orders,
-        Ok(Err(e)) => {
-            tracing::error!("Database error while fetching neighboring groups: {:?}", e);
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while fetching neighboring groups: {:?}", elapsed);
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                update_timeout
-            )));
-        }
-    };
+    .await?;
 
     // Calculate the new display_order using gap-based approach
     let new_display_order = if all_orders.is_empty() {
@@ -258,37 +229,22 @@ pub async fn update_display_order(
         RETURNING id
     "#;
 
-    match tokio::time::timeout(
+    timeout_query(
         update_timeout,
         sqlx::query_scalar::<_, Option<String>>(update_query)
             .bind(final_display_order)
             .bind(&group_id)
             .fetch_optional(&db),
     )
-    .await
-    {
-        Ok(Ok(_)) => {
-            inner.redis_cache.invalidate_user(&user_id).await;
-            Ok(Json(UpdateDisplayOrderResponse {
-                success: true,
-                message: format!(
-                    "Display order updated successfully to position {:.2}",
-                    final_display_order
-                ),
-            }))
-        }
-        Ok(Err(e)) => {
-            tracing::error!("Database error while updating display order: {:?}", e);
-            Err(AppError::from(e))
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while updating display order: {:?}", elapsed);
-            Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                update_timeout
-            )))
-        }
-    }
+    .await?;
+    inner.redis_cache.invalidate_user(&user_id).await;
+    Ok(Json(UpdateDisplayOrderResponse {
+        success: true,
+        message: format!(
+            "Display order updated successfully to position {:.2}",
+            final_display_order
+        ),
+    }))
 }
 
 #[tracing::instrument(name = "Create new group", skip(inner))]
@@ -297,10 +253,8 @@ pub async fn create_group(
     State(inner): State<InnerState>,
     Json(payload): Json<CreateGroupRequest>,
 ) -> Result<Json<CreateGroupResponse>, AppError> {
-
     let InnerState { db, .. } = inner;
     let create_timeout = tokio::time::Duration::from_millis(5000);
-
 
     enforce_group_creation_limit(&db, &user_id, payload.parent_id.is_some()).await?;
 
@@ -312,19 +266,17 @@ pub async fn create_group(
             WHERE g.id = $1 AND u.id = $2
         "#;
 
-        let parent_info = match tokio::time::timeout(
+        let parent_info = match timeout_query(
             create_timeout,
             sqlx::query_as::<_, (String, Option<i32>)>(verify_parent_query)
                 .bind(parent_id)
                 .bind(&user_id)
                 .fetch_optional(&db),
         )
-        .await
+        .await?
         {
-            Ok(Ok(Some((_, nesting_level)))) => {
-                Some(nesting_level.unwrap_or(0))
-            }
-            Ok(Ok(None)) => {
+            Some((_, nesting_level)) => Some(nesting_level.unwrap_or(0)),
+            None => {
                 tracing::warn!(
                     "Parent group {} not found or user {} does not own it",
                     parent_id,
@@ -333,17 +285,6 @@ pub async fn create_group(
                 return Err(AppError::NotFound(format!(
                     "Parent group '{}' not found",
                     parent_id
-                )));
-            }
-            Ok(Err(e)) => {
-                tracing::error!("Database error while validating parent group: {:?}", e);
-                return Err(AppError::from(e));
-            }
-            Err(elapsed) => {
-                tracing::error!("Timeout while validating parent group: {:?}", elapsed);
-                return Err(AppError::Database(anyhow::anyhow!(
-                    "Database query timeout after {:?}",
-                    create_timeout
                 )));
             }
         };
@@ -372,32 +313,17 @@ pub async fn create_group(
             GROUP BY g.nesting_level
         "#;
 
-        match tokio::time::timeout(
+        let (parent_nesting, max_order) = timeout_query(
             create_timeout,
             sqlx::query_as::<_, (Option<i32>, Option<f64>)>(parent_info_query)
                 .bind(parent_id)
                 .bind(&user_id)
                 .fetch_one(&db),
         )
-        .await
-        {
-            Ok(Ok((parent_nesting, max_order))) => {
-                let nesting = parent_nesting.unwrap_or(0) + 1;
-                let order = max_order.unwrap_or(1.0);
-                (nesting, order)
-            }
-            Ok(Err(e)) => {
-                tracing::error!("Database error while fetching parent info: {:?}", e);
-                return Err(AppError::from(e));
-            }
-            Err(elapsed) => {
-                tracing::error!("Timeout while fetching parent info: {:?}", elapsed);
-                return Err(AppError::Database(anyhow::anyhow!(
-                    "Database query timeout after {:?}",
-                    create_timeout
-                )));
-            }
-        }
+        .await?;
+        let nesting = parent_nesting.unwrap_or(0) + 1;
+        let order = max_order.unwrap_or(1.0);
+        (nesting, order)
     } else {
         // Top-level group
         let max_order_query = r#"
@@ -406,28 +332,14 @@ pub async fn create_group(
             WHERE user_id = $1 AND parent_id IS NULL
         "#;
 
-        let next_order = match tokio::time::timeout(
+        let next_order = timeout_query(
             create_timeout,
             sqlx::query_scalar::<_, Option<f64>>(max_order_query)
                 .bind(&user_id)
                 .fetch_one(&db),
         )
-        .await
-        {
-            Ok(Ok(Some(order))) => order,
-            Ok(Ok(None)) => 1.0,
-            Ok(Err(e)) => {
-                tracing::error!("Database error while fetching max display order: {:?}", e);
-                return Err(AppError::from(e));
-            }
-            Err(elapsed) => {
-                tracing::error!("Timeout while fetching max display order: {:?}", elapsed);
-                return Err(AppError::Database(anyhow::anyhow!(
-                    "Database query timeout after {:?}",
-                    create_timeout
-                )));
-            }
-        };
+        .await?
+        .unwrap_or(1.0);
 
         (0, next_order)
     };
@@ -438,7 +350,7 @@ pub async fn create_group(
         RETURNING id, created_at, updated_at, name, icon, user_id, description, category, parent_id, nesting_level, display_order, enable_groupshelf
     "#;
 
-    let new_group = match tokio::time::timeout(
+    let new_group = timeout_query(
         create_timeout,
         sqlx::query_as::<_, Group>(insert_query)
             .bind(&group_id)
@@ -453,23 +365,7 @@ pub async fn create_group(
             .bind(payload.enable_groupshelf)
             .fetch_one(&db),
     )
-    .await
-    {
-        Ok(Ok(group)) => {
-            group
-        }
-        Ok(Err(e)) => {
-            tracing::error!("Database error while creating group: {:?}", e);
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while creating group: {:?}", elapsed);
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                create_timeout
-            )));
-        }
-    };
+    .await?;
 
     inner.redis_cache.invalidate_user(&user_id).await;
     Ok(Json(CreateGroupResponse {
@@ -489,39 +385,22 @@ pub async fn delete_group(
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<UpdateDisplayOrderResponse>, AppError> {
-
     let InnerState { db, .. } = inner;
     let delete_timeout = tokio::time::Duration::from_millis(10000);
-
-
 
     let verify_query = r#"
         SELECT id FROM groups WHERE id = $1 AND user_id = $2
     "#;
 
-    let group_exists = match tokio::time::timeout(
+    let group_exists = timeout_query(
         delete_timeout,
         sqlx::query_scalar::<_, String>(verify_query)
             .bind(&group_id)
             .bind(&user_id)
             .fetch_optional(&db),
     )
-    .await
-    {
-        Ok(Ok(Some(_))) => true,
-        Ok(Ok(None)) => false,
-        Ok(Err(e)) => {
-            tracing::error!("Database error while verifying group ownership: {:?}", e);
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while verifying group ownership: {:?}", elapsed);
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                delete_timeout
-            )));
-        }
-    };
+    .await?
+    .is_some();
 
     if !group_exists {
         tracing::warn!(
@@ -547,30 +426,14 @@ pub async fn delete_group(
         SELECT id FROM child_groups WHERE id != $1
     "#;
 
-    let child_group_ids = match tokio::time::timeout(
+    let child_group_ids = timeout_query(
         delete_timeout,
         sqlx::query_scalar::<_, String>(get_children_query)
             .bind(&group_id)
             .bind(&user_id)
             .fetch_all(&db),
     )
-    .await
-    {
-        Ok(Ok(ids)) => {
-            ids
-        }
-        Ok(Err(e)) => {
-            tracing::error!("Database error while fetching child groups: {:?}", e);
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while fetching child groups: {:?}", elapsed);
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                delete_timeout
-            )));
-        }
-    };
+    .await?;
 
     let mut tx = db.begin().await?;
 
@@ -582,28 +445,12 @@ pub async fn delete_group(
         .collect::<Vec<String>>();
 
     if !all_group_ids_to_delete.is_empty() {
-        let delete_channels = sqlx::query(
-            "DELETE FROM channels WHERE user_id = $1 AND group_id = ANY($2)",
-        )
-        .bind(&user_id)
-        .bind(&all_group_ids_to_delete);
+        let delete_channels =
+            sqlx::query("DELETE FROM channels WHERE user_id = $1 AND group_id = ANY($2)")
+                .bind(&user_id)
+                .bind(&all_group_ids_to_delete);
 
-        match tokio::time::timeout(delete_timeout, delete_channels.execute(&mut *tx)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::error!("Database error while deleting channels: {:?}", e);
-                tx.rollback().await?;
-                return Err(AppError::from(e));
-            }
-            Err(elapsed) => {
-                tracing::error!("Timeout while deleting channels: {:?}", elapsed);
-                tx.rollback().await?;
-                return Err(AppError::Database(anyhow::anyhow!(
-                    "Database query timeout after {:?} for deleting channels",
-                    delete_timeout
-                )));
-            }
-        }
+        timeout_query(delete_timeout, delete_channels.execute(&mut *tx)).await?;
     }
 
     // Delete share links for all groups (to avoid foreign key constraints)
@@ -611,22 +458,7 @@ pub async fn delete_group(
         let delete_share_links = sqlx::query("DELETE FROM share_links WHERE group_id = ANY($1)")
             .bind(&all_group_ids_to_delete);
 
-        match tokio::time::timeout(delete_timeout, delete_share_links.execute(&mut *tx)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::error!("Database error while deleting share links: {:?}", e);
-                tx.rollback().await?;
-                return Err(AppError::from(e));
-            }
-            Err(elapsed) => {
-                tracing::error!("Timeout while deleting share links: {:?}", elapsed);
-                tx.rollback().await?;
-                return Err(AppError::Database(anyhow::anyhow!(
-                    "Database query timeout after {:?} for deleting share links",
-                    delete_timeout
-                )));
-            }
-        }
+        timeout_query(delete_timeout, delete_share_links.execute(&mut *tx)).await?;
     }
 
     // Delete all child groups first (to avoid foreign key constraints)
@@ -635,69 +467,39 @@ pub async fn delete_group(
             .bind(&user_id)
             .bind(&child_group_ids);
 
-        match tokio::time::timeout(delete_timeout, delete_children.execute(&mut *tx)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::error!("Database error while deleting child groups: {:?}", e);
-                tx.rollback().await?;
-                return Err(AppError::from(e));
-            }
-            Err(elapsed) => {
-                tracing::error!("Timeout while deleting child groups: {:?}", elapsed);
-                tx.rollback().await?;
-                return Err(AppError::Database(anyhow::anyhow!(
-                    "Database query timeout after {:?} for deleting child groups",
-                    delete_timeout
-                )));
-            }
-        }
+        timeout_query(delete_timeout, delete_children.execute(&mut *tx)).await?;
     }
 
     let delete_main_query = r#"
         DELETE FROM groups WHERE id = $1 AND user_id = $2
     "#;
 
-    match tokio::time::timeout(
+    let result = timeout_query(
         delete_timeout,
         sqlx::query(delete_main_query)
             .bind(&group_id)
             .bind(&user_id)
             .execute(&mut *tx),
     )
-    .await
-    {
-        Ok(Ok(result)) => {
-            if result.rows_affected() > 0 {
-                tx.commit().await?;
-                inner.redis_cache.invalidate_user(&user_id).await;
-                Ok(Json(UpdateDisplayOrderResponse {
-                    success: true,
-                    message: format!(
-                        "Group '{}' and {} child groups deleted successfully",
-                        group_id,
-                        child_group_ids.len()
-                    ),
-                }))
-            } else {
-                tx.rollback().await?;
-                tracing::warn!("Group {} not found or already deleted", group_id);
-                Err(AppError::NotFound(format!(
-                    "Group '{}' not found",
-                    group_id
-                )))
-            }
-        }
-        Ok(Err(e)) => {
-            tracing::error!("Database error while deleting main group: {:?}", e);
-            Err(AppError::from(e))
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while deleting main group: {:?}", elapsed);
-            Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                delete_timeout
-            )))
-        }
+    .await?;
+    if result.rows_affected() > 0 {
+        tx.commit().await?;
+        inner.redis_cache.invalidate_user(&user_id).await;
+        Ok(Json(UpdateDisplayOrderResponse {
+            success: true,
+            message: format!(
+                "Group '{}' and {} child groups deleted successfully",
+                group_id,
+                child_group_ids.len()
+            ),
+        }))
+    } else {
+        tx.rollback().await?;
+        tracing::warn!("Group {} not found or already deleted", group_id);
+        Err(AppError::NotFound(format!(
+            "Group '{}' not found",
+            group_id
+        )))
     }
 }
 
@@ -707,10 +509,10 @@ pub async fn get_group_by_id(
     State(inner): State<InnerState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<GetGroupResponse>, AppError> {
-
-    let InnerState { db, redis_cache, .. } = inner.clone();
+    let InnerState {
+        db, redis_cache, ..
+    } = inner.clone();
     let fetch_timeout = tokio::time::Duration::from_millis(5000);
-
 
     let group_query = r#"
         SELECT DISTINCT g.*
@@ -719,19 +521,17 @@ pub async fn get_group_by_id(
         WHERE g.id = $1 AND (g.user_id = $2 OR gm.user_id = $2)
     "#;
 
-    let mut group = match tokio::time::timeout(
+    let mut group = match timeout_query(
         fetch_timeout,
         sqlx::query_as::<_, Group>(group_query)
             .bind(&group_id)
             .bind(&user_id)
             .fetch_optional(&db),
     )
-    .await
+    .await?
     {
-        Ok(Ok(Some(group))) => {
-            group
-        }
-        Ok(Ok(None)) => {
+        Some(group) => group,
+        None => {
             tracing::warn!(
                 "Group {} not found or user {} does not own it",
                 group_id,
@@ -742,41 +542,25 @@ pub async fn get_group_by_id(
                 group_id
             )));
         }
-        Ok(Err(e)) => {
-            tracing::error!(
-                "Database error while fetching group {} for user {}: {:?}",
-                group_id,
-                user_id,
-                e
-            );
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!(
-                "Timeout while fetching group {} for user {}: {:?}",
-                group_id,
-                user_id,
-                elapsed
-            );
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                fetch_timeout
-            )));
-        }
     };
 
     let channels = all_channels_by_group_id(
         State(inner.clone()),
         Path(group_id.clone()),
         user_id.clone(),
-    ).await?;
+    )
+    .await?;
 
     group.channels = channels;
     group.channel_count = Some(group.channels.len() as i64);
 
     redis_cache.invalidate_user(&user_id).await;
 
-    Ok(Json(GetGroupResponse { success: true, message: "Group fetched successfully".to_string(), data: group }))
+    Ok(Json(GetGroupResponse {
+        success: true,
+        message: "Group fetched successfully".to_string(),
+        data: group,
+    }))
 }
 
 #[tracing::instrument(
@@ -790,10 +574,8 @@ pub async fn update_group(
     Path(group_id): Path<String>,
     Json(payload): Json<UpdateGroupRequest>,
 ) -> Result<Json<CreateGroupResponse>, AppError> {
-
     let InnerState { db, .. } = inner;
     let update_timeout = tokio::time::Duration::from_millis(10000);
-
 
     let verify_query = r#"
         SELECT id
@@ -810,29 +592,15 @@ pub async fn update_group(
         );
     "#;
 
-    let group_exists = match tokio::time::timeout(
+    let group_exists = timeout_query(
         update_timeout,
         sqlx::query_scalar::<_, String>(verify_query)
             .bind(&group_id)
             .bind(&user_id)
             .fetch_optional(&db),
     )
-    .await
-    {
-        Ok(Ok(Some(_))) => true,
-        Ok(Ok(None)) => false,
-        Ok(Err(e)) => {
-            tracing::error!("Database error while verifying group ownership: {:?}", e);
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while verifying group ownership: {:?}", elapsed);
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                update_timeout
-            )));
-        }
-    };
+    .await?
+    .is_some();
 
     if !group_exists {
         tracing::warn!(
@@ -852,29 +620,15 @@ pub async fn update_group(
                 SELECT id FROM groups WHERE id = $1 AND user_id = $2
             "#;
 
-            let parent_exists = match tokio::time::timeout(
+            let parent_exists = timeout_query(
                 update_timeout,
                 sqlx::query_scalar::<_, String>(parent_verify_query)
                     .bind(parent_id)
                     .bind(&user_id)
                     .fetch_optional(&db),
             )
-            .await
-            {
-                Ok(Ok(Some(_))) => true,
-                Ok(Ok(None)) => false,
-                Ok(Err(e)) => {
-                    tracing::error!("Database error while verifying parent group: {:?}", e);
-                    return Err(AppError::from(e));
-                }
-                Err(elapsed) => {
-                    tracing::error!("Timeout while verifying parent group: {:?}", elapsed);
-                    return Err(AppError::Database(anyhow::anyhow!(
-                        "Database query timeout after {:?}",
-                        update_timeout
-                    )));
-                }
-            };
+            .await?
+            .is_some();
 
             if !parent_exists {
                 tracing::warn!("Parent group {} not found for user {}", parent_id, email);
@@ -910,7 +664,7 @@ pub async fn update_group(
             RETURNING *;
         "#;
 
-    let updated_group = match tokio::time::timeout(
+    let updated_group = timeout_query(
         update_timeout,
         sqlx::query_as::<_, Group>(update_query)
             .bind(&group_id)
@@ -923,23 +677,7 @@ pub async fn update_group(
             .bind(&user_id)
             .fetch_one(&db),
     )
-    .await
-    {
-        Ok(Ok(group)) => {
-            group
-        }
-        Ok(Err(e)) => {
-            tracing::error!("Database error while updating group {}: {:?}", group_id, e);
-            return Err(AppError::from(e));
-        }
-        Err(elapsed) => {
-            tracing::error!("Timeout while updating group {}: {:?}", group_id, elapsed);
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Database query timeout after {:?}",
-                update_timeout
-            )));
-        }
-    };
+    .await?;
 
     inner.redis_cache.invalidate_user(&user_id).await;
 
@@ -956,7 +694,11 @@ mod tests {
     use crate::test_support::{auth_user, fixtures};
 
     async fn count(pool: &sqlx::PgPool, sql: &'static str, id: &str) -> i64 {
-        sqlx::query_scalar(sql).bind(id).fetch_one(pool).await.unwrap()
+        sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     async fn subgroup(pool: &sqlx::PgPool, owner: &str, parent: &str) -> String {
@@ -991,17 +733,41 @@ mod tests {
             .await
             .unwrap();
 
-        let _ = delete_group(auth_user(&email, &owner), State(db.inner_state()), Path(root.clone()))
-            .await
-            .expect("delete succeeds");
+        let _ = delete_group(
+            auth_user(&email, &owner),
+            State(db.inner_state()),
+            Path(root.clone()),
+        )
+        .await
+        .expect("delete succeeds");
 
         for g in [&root, &child, &grandchild] {
-            assert_eq!(count(p, "SELECT COUNT(*) FROM groups WHERE id = $1", g).await, 0);
-            assert_eq!(count(p, "SELECT COUNT(*) FROM channels WHERE group_id = $1", g).await, 0);
-            assert_eq!(count(p, "SELECT COUNT(*) FROM share_links WHERE group_id = $1", g).await, 0);
+            assert_eq!(
+                count(p, "SELECT COUNT(*) FROM groups WHERE id = $1", g).await,
+                0
+            );
+            assert_eq!(
+                count(p, "SELECT COUNT(*) FROM channels WHERE group_id = $1", g).await,
+                0
+            );
+            assert_eq!(
+                count(p, "SELECT COUNT(*) FROM share_links WHERE group_id = $1", g).await,
+                0
+            );
         }
-        assert_eq!(count(p, "SELECT COUNT(*) FROM groups WHERE id = $1", &unrelated).await, 1);
-        assert_eq!(count(p, "SELECT COUNT(*) FROM channels WHERE group_id = $1", &unrelated).await, 1);
+        assert_eq!(
+            count(p, "SELECT COUNT(*) FROM groups WHERE id = $1", &unrelated).await,
+            1
+        );
+        assert_eq!(
+            count(
+                p,
+                "SELECT COUNT(*) FROM channels WHERE group_id = $1",
+                &unrelated
+            )
+            .await,
+            1
+        );
     }
 
     #[tokio::test]
@@ -1014,9 +780,25 @@ mod tests {
         let group = fixtures::group(p, &owner).await;
         fixtures::channel(p, &owner, &group).await;
 
-        let res = delete_group(auth_user(&intruder_email, &intruder), State(db.inner_state()), Path(group.clone())).await;
+        let res = delete_group(
+            auth_user(&intruder_email, &intruder),
+            State(db.inner_state()),
+            Path(group.clone()),
+        )
+        .await;
         assert!(res.is_err());
-        assert_eq!(count(p, "SELECT COUNT(*) FROM groups WHERE id = $1", &group).await, 1);
-        assert_eq!(count(p, "SELECT COUNT(*) FROM channels WHERE group_id = $1", &group).await, 1);
+        assert_eq!(
+            count(p, "SELECT COUNT(*) FROM groups WHERE id = $1", &group).await,
+            1
+        );
+        assert_eq!(
+            count(
+                p,
+                "SELECT COUNT(*) FROM channels WHERE group_id = $1",
+                &group
+            )
+            .await,
+            1
+        );
     }
 }
