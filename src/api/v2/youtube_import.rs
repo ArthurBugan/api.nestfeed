@@ -206,34 +206,31 @@ fn unescape_html(s: &str) -> String {
 }
 
 /// Parse YouTube count text such as `3.53M subscribers` / `1,234 videos`.
+/// The multiplier is the suffix right after the number, not any letter in
+/// the text (the "b" of "subscribers" used to make 512 into 512 billion).
 fn parse_count_text(text: &str) -> Option<i64> {
-    let num_part: String = text
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.')
-        .collect();
-    let num_part = num_part.replace(',', "");
-    if num_part.is_empty() {
-        return None;
-    }
-    let mult: i64 = if text.contains('K') || text.contains('k') {
-        1_000
-    } else if text.contains('M') || text.contains('m') {
-        1_000_000
-    } else if text.contains('B') || text.contains('b') {
-        1_000_000_000
-    } else {
-        1
+    let text = text.trim_start();
+    let num_len = text
+        .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+        .unwrap_or(text.len());
+    let number: f64 = text[..num_len].replace(',', "").parse().ok()?;
+    let mult = match text[num_len..].trim_start().chars().next() {
+        Some('K' | 'k') => 1e3,
+        Some('M') => 1e6,
+        Some('B') => 1e9,
+        _ => 1.0,
     };
-    num_part
-        .parse::<f64>()
-        .ok()
-        .map(|v| (v * mult as f64) as i64)
+    Some((number * mult).round() as i64)
 }
 
 /// Extract the human label following a `"simpleText":"…"` occurrence after `after_key`.
 fn find_simple_text_after(html: &str, after_key: &str) -> Option<String> {
     let i = html.find(after_key)?;
-    let window = &html[i..i + 800.min(html.len() - i)];
+    let mut end = (i + 800).min(html.len());
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let window = &html[i..end];
     let needle = "\"simpleText\":\"";
     let j = window.find(needle)?;
     let rest = &window[j + needle.len()..];
@@ -742,4 +739,38 @@ pub async fn resolve(
             playlists,
         },
     }))
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    fn count_suffix_is_the_one_after_the_number() {
+        assert_eq!(parse_count_text("512 subscribers"), Some(512));
+        assert_eq!(parse_count_text("5 comments"), Some(5));
+        assert_eq!(parse_count_text("1,234 videos"), Some(1234));
+        assert_eq!(parse_count_text("3.53M subscribers"), Some(3_530_000));
+        assert_eq!(parse_count_text("1.2K subscribers"), Some(1200));
+        assert_eq!(parse_count_text("2B views"), Some(2_000_000_000));
+        assert_eq!(parse_count_text("no number"), None);
+    }
+
+    #[test]
+    fn simple_text_window_handles_non_ascii() {
+        // The 800-byte window used to end inside a multi-byte character.
+        let html = format!(
+            "\"subscriberCountText\"{}\"simpleText\":\"512 inscritos\"",
+            "é".repeat(500)
+        );
+        assert_eq!(
+            find_simple_text_after(&html, "\"subscriberCountText\""),
+            None
+        );
+        let near = "\"subscriberCountText\":{\"simpleText\":\"1,5 mil inscrições\"}ü".to_string();
+        assert_eq!(
+            find_simple_text_after(&near, "\"subscriberCountText\"").as_deref(),
+            Some("1,5 mil inscrições")
+        );
+    }
 }
