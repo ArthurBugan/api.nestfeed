@@ -235,7 +235,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(15))
-        .pool_max_idle_per_host(20)
+        .pool_max_idle_per_host(32)
         .build()?;
 
     crate::api::v3::services::anime_import::spawn_scheduler(db.clone(), http_client.clone());
