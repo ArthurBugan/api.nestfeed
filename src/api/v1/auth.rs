@@ -19,8 +19,8 @@ use crate::{
     api::{
         common::ApiResponse,
         v1::{
-            discord_auth::SocialLoginSessionStatus,
-            oauth::{fetch_user_profile, update_user_session, AuthRequest, OAuthProvider, Session},
+            discord_auth::{social_session_status, SocialLoginSessionStatus},
+            oauth::{fetch_user_profile, update_user_session, AuthRequest, OAuthProvider},
         },
     },
     errors::AppError,
@@ -163,32 +163,10 @@ async fn fetch_refresh_token(db: &sqlx::PgPool, email: &str) -> Result<RefreshTo
 #[tracing::instrument(name = "Check Google session", skip(inner))]
 pub async fn check_google_session(
     State(inner): State<InnerState>,
-    AuthUser { email, .. }: AuthUser,
+    AuthUser { user_id, .. }: AuthUser,
 ) -> Result<Json<ApiResponse<SocialLoginSessionStatus>>, AppError> {
-    let InnerState { db, .. } = inner;
-
-    let session: Option<Session> = sqlx::query_as::<_, Session>(
-        "SELECT expires_at FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'google'",
-    )
-    .bind(&email)
-    .fetch_optional(&db)
-    .await?;
-
-    if session.is_none() {
-        tracing::info!("No Google session found for user: {}", email);
-        return Ok(Json(ApiResponse::error(
-            "No Google session found".to_string(),
-        )));
-    }
-
-    let session = session.unwrap();
-    tracing::info!("Valid session found for user: {}", email);
-    Ok(Json(ApiResponse::success(SocialLoginSessionStatus {
-        connected: true,
-        provider: "google".to_string(),
-        expired: false,
-        expires_at: session.expires_at.to_rfc3339(),
-    })))
+    // It always answered expired: false.
+    social_session_status(&inner.db, &user_id, "google").await
 }
 
 #[tracing::instrument(name = "Disconnect Google session", skip(inner))]
@@ -254,5 +232,34 @@ mod token_expiry_tests {
     async fn missing_expires_in_means_now() {
         let expiry = calculate_token_expiry(None).await.and_utc();
         assert!((expiry - Utc::now()).num_seconds().abs() <= 5);
+    }
+}
+
+#[cfg(test)]
+mod session_status_tests {
+    use super::*;
+    use crate::test_support::{auth_user, fixtures};
+
+    #[tokio::test]
+    async fn reports_an_expired_google_session_as_expired() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let me = fixtures::user(p, None).await;
+        let email = fixtures::email_of(p, &me).await;
+        sqlx::query(
+            "INSERT INTO sessions (user_id, session_id, refresh_token, expires_at, provider)
+             VALUES ($1, 'tok', 'ref', NOW() - interval '1 hour', 'google')",
+        )
+        .bind(&me)
+        .execute(p)
+        .await
+        .unwrap();
+
+        let Json(res) = check_google_session(State(db.inner_state()), auth_user(&email, &me))
+            .await
+            .unwrap();
+        let status = res.data.unwrap();
+        assert!(status.connected);
+        assert!(status.expired);
     }
 }

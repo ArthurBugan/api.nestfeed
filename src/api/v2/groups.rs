@@ -614,29 +614,50 @@ pub async fn update_group(
         )));
     }
 
-    if let Some(parent_id) = &payload.parent_id {
-        if parent_id != "none" {
-            let parent_verify_query = r#"
-                SELECT id FROM groups WHERE id = $1 AND user_id = $2
-            "#;
-
-            let parent_exists = timeout_query(
-                update_timeout,
-                sqlx::query_scalar::<_, String>(parent_verify_query)
-                    .bind(parent_id)
-                    .bind(&user_id)
-                    .fetch_optional(&db),
+    // The web app sends "none" for "no parent"; it used to be written to
+    // the foreign key column as is.
+    let parent_id = payload
+        .parent_id
+        .as_deref()
+        .filter(|p| !p.is_empty() && *p != "none");
+    if let Some(parent_id) = parent_id {
+        if parent_id == group_id {
+            return Err(AppError::Validation(
+                "A group cannot be its own parent".to_string(),
+            ));
+        }
+        // The parent must be the user's, and not below this group: walking
+        // up from the parent must not reach it.
+        let (parent_exists, makes_cycle): (bool, bool) = timeout_query(
+            update_timeout,
+            sqlx::query_as(
+                r#"
+                WITH RECURSIVE up AS (
+                    SELECT id, parent_id, 0 AS depth FROM groups WHERE id = $1
+                    UNION ALL
+                    SELECT g.id, g.parent_id, up.depth + 1 FROM groups g JOIN up ON g.id = up.parent_id
+                    WHERE up.depth < 32
+                )
+                SELECT EXISTS (SELECT 1 FROM groups WHERE id = $1 AND user_id = $3),
+                       EXISTS (SELECT 1 FROM up WHERE id = $2)
+                "#,
             )
-            .await?
-            .is_some();
-
-            if !parent_exists {
-                tracing::warn!("Parent group {} not found for user {}", parent_id, email);
-                return Err(AppError::NotFound(format!(
-                    "Parent group '{}' not found",
-                    parent_id
-                )));
-            }
+            .bind(parent_id)
+            .bind(&group_id)
+            .bind(&user_id)
+            .fetch_one(&db),
+        )
+        .await?;
+        if !parent_exists {
+            return Err(AppError::NotFound(format!(
+                "Parent group '{}' not found",
+                parent_id
+            )));
+        }
+        if makes_cycle {
+            return Err(AppError::Validation(
+                "A group cannot be moved under one of its own subgroups".to_string(),
+            ));
         }
     }
 
@@ -672,7 +693,7 @@ pub async fn update_group(
             .bind(&payload.description)
             .bind(&payload.category)
             .bind(&payload.icon)
-            .bind(&payload.parent_id)
+            .bind(parent_id)
             .bind(payload.enable_groupshelf)
             .bind(&user_id)
             .fetch_one(&db),
@@ -799,6 +820,64 @@ mod tests {
             )
             .await,
             1
+        );
+    }
+
+    fn update_req(parent: Option<&str>) -> Json<UpdateGroupRequest> {
+        Json(UpdateGroupRequest {
+            name: "renamed".into(),
+            description: None,
+            category: "c".into(),
+            icon: "i".into(),
+            parent_id: parent.map(str::to_string),
+            enable_groupshelf: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn update_group_parent_none_cycles_and_self() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let me = fixtures::user(p, None).await;
+        let email = fixtures::email_of(p, &me).await;
+        let root = fixtures::group(p, &me).await;
+        let child = fixtures::group(p, &me).await;
+        sqlx::query("UPDATE groups SET parent_id = $1 WHERE id = $2")
+            .bind(&root)
+            .bind(&child)
+            .execute(p)
+            .await
+            .unwrap();
+        let update = |id: &str, parent: &str| {
+            let state = db.inner_state();
+            let auth = auth_user(&email, &me);
+            let (id, parent) = (id.to_string(), parent.to_string());
+            async move { update_group(auth, State(state), Path(id), update_req(Some(&parent))).await }
+        };
+
+        // "none" is how the web app says "no parent".
+        let _ = update(&child, "none")
+            .await
+            .expect("none clears the parent");
+        assert_eq!(
+            count(
+                p,
+                "SELECT COUNT(*) FROM groups WHERE id = $1 AND parent_id IS NULL",
+                &child
+            )
+            .await,
+            1
+        );
+
+        assert!(
+            matches!(update(&root, &root).await, Err(AppError::Validation(_))),
+            "own parent"
+        );
+
+        let _ = update(&child, &root).await.expect("child under root");
+        assert!(
+            matches!(update(&root, &child).await, Err(AppError::Validation(_))),
+            "a group under its own descendant makes a cycle"
         );
     }
 }

@@ -94,40 +94,33 @@ pub async fn discord_login(
 #[tracing::instrument(name = "Check Discord session", skip(inner))]
 pub async fn check_discord_session(
     State(inner): State<InnerState>,
-    AuthUser { email, .. }: AuthUser,
+    AuthUser { user_id, .. }: AuthUser,
 ) -> Result<Json<ApiResponse<SocialLoginSessionStatus>>, AppError> {
-    let InnerState { db, .. } = inner;
+    social_session_status(&inner.db, &user_id, "discord").await
+}
 
+/// Whether the user has linked `provider`, and whether its token expired.
+pub async fn social_session_status(
+    db: &sqlx::PgPool,
+    user_id: &str,
+    provider: &str,
+) -> Result<Json<ApiResponse<SocialLoginSessionStatus>>, AppError> {
     let session: Option<Session> = sqlx::query_as::<_, Session>(
-        "SELECT expires_at FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1 LIMIT 1) AND provider = 'discord'",
+        "SELECT expires_at FROM sessions WHERE user_id = $1 AND provider = $2",
     )
-    .bind(&email)
-    .fetch_optional(&db)
+    .bind(user_id)
+    .bind(provider)
+    .fetch_optional(db)
     .await?;
-
-    match session {
-        Some(session) => {
-            let is_expired = session.expires_at < chrono::Utc::now();
-            tracing::info!(
-                "Discord session found for user: {}, expired: {}",
-                email,
-                is_expired
-            );
-
-            Ok(Json(ApiResponse::success(SocialLoginSessionStatus {
-                connected: true,
-                provider: "discord".to_string(),
-                expired: is_expired,
-                expires_at: session.expires_at.to_rfc3339(),
-            })))
-        }
-        None => {
-            tracing::info!("No Discord session found for user: {}", email);
-            Ok(Json(ApiResponse::error(
-                "No Discord session found".to_string(),
-            )))
-        }
-    }
+    Ok(Json(match session {
+        Some(session) => ApiResponse::success(SocialLoginSessionStatus {
+            connected: true,
+            provider: provider.to_string(),
+            expired: session.expires_at < chrono::Utc::now(),
+            expires_at: session.expires_at.to_rfc3339(),
+        }),
+        None => ApiResponse::error(format!("No {} session found", provider)),
+    }))
 }
 
 #[tracing::instrument(name = "Disconnect Discord session", skip(inner))]

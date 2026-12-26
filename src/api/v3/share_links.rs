@@ -96,13 +96,22 @@ pub async fn list_share_links(
         return Ok(Json(cached));
     }
 
+    // A subquery, not a join on group_members: the join listed each link
+    // once per member of its group.
     let base_access = Condition::any()
         .add(groups::Column::UserId.eq(user_id.clone()))
-        .add(group_members::Column::UserId.eq(user_id.clone()));
+        .add(
+            groups::Column::Id.in_subquery(
+                sea_orm::sea_query::Query::select()
+                    .column(group_members::Column::GroupId)
+                    .from(group_members::Entity)
+                    .and_where(group_members::Column::UserId.eq(user_id.clone()))
+                    .to_owned(),
+            ),
+        );
 
     let mut count_q = share_links::Entity::find()
         .join(JoinType::LeftJoin, share_links::Relation::Groups.def())
-        .join(JoinType::LeftJoin, groups::Relation::GroupMembers.def())
         .filter(base_access.clone());
 
     if let Some(search) = &params.search {
@@ -116,18 +125,12 @@ pub async fn list_share_links(
         }
     }
 
-    let total_result_u64 = count_q
-        .select_only()
-        .column(share_links::Column::Id)
-        .distinct()
-        .count(&sea_db)
-        .await?;
+    let total_result_u64 = count_q.count(&sea_db).await?;
 
     let total_result = total_result_u64.try_into().unwrap();
 
     let mut data_q = share_links::Entity::find()
         .join(JoinType::LeftJoin, share_links::Relation::Groups.def())
-        .join(JoinType::LeftJoin, groups::Relation::GroupMembers.def())
         .filter(base_access)
         .select_only()
         .column(share_links::Column::Id)
@@ -357,4 +360,46 @@ pub async fn delete_share_link(
         "Share link {} deleted successfully",
         share_link_id
     ))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{auth_user, fixtures};
+
+    #[tokio::test]
+    async fn each_link_is_listed_once_however_many_members() {
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let owner = fixtures::user(p, None).await;
+        let group = fixtures::group(p, &owner).await;
+        for _ in 0..3 {
+            let m = fixtures::user(p, None).await;
+            fixtures::member(p, &group, &m, "viewer").await;
+        }
+        sqlx::query(
+            "INSERT INTO share_links (id, group_id, link_code, link_type) VALUES ($1, $2, $3, 'view')",
+        )
+        .bind(fixtures::new_id())
+        .bind(&group)
+        .bind(fixtures::new_id())
+        .execute(p)
+        .await
+        .unwrap();
+        let email = fixtures::email_of(p, &owner).await;
+
+        let Json(res) = list_share_links(
+            auth_user(&email, &owner),
+            State(db.inner_state()),
+            Query(ListShareLinksParams {
+                page: None,
+                limit: None,
+                search: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.data.len(), 1);
+        assert_eq!(res.pagination.total, 1);
+    }
 }
