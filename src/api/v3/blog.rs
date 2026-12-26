@@ -645,10 +645,7 @@ mod tests {
     async fn works_without_redis() {
         let mock = MockDirectus::default();
         let url = mock.start().await;
-        let pool = deadpool_redis::Config::from_url("redis://127.0.0.1:1/0")
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .unwrap();
-        let cache = RedisCache { pool };
+        let cache = RedisCache::from_url("redis://127.0.0.1:1/0").unwrap();
         let client = reqwest::Client::new();
         let params = unique_params();
 
