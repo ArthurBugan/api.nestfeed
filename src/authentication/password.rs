@@ -163,7 +163,6 @@ pub async fn send_forget_password_email(
         &String::from("https://nestfeed.app"),
         forget_password_token
     );
-    tracing::debug!("Generated confirmation link: {}", confirmation_link);
 
     let template_id = 3;
     tracing::debug!("Using email template ID: {}", template_id);
@@ -459,5 +458,23 @@ mod tests {
 
         let res = crate::api::v1::user::get_password_confirmation_token_from_user(&db.pool, "never-committed".into()).await;
         assert!(res.is_err());
+    }
+}
+
+#[cfg(test)]
+mod reset_expiry_tests {
+    use crate::test_support::fixtures;
+
+    #[tokio::test]
+    async fn reset_token_expires_after_an_hour() {
+        let db = crate::test_db!();
+        let user = fixtures::user(&db.pool, None).await;
+        sqlx::query("UPDATE users SET recovery_token = 'old', recovery_sent_at = CURRENT_TIMESTAMP - INTERVAL '2 hours' WHERE id = $1")
+            .bind(&user)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let res = crate::api::v1::user::get_password_confirmation_token_from_user(&db.pool, "old".into()).await;
+        assert!(res.is_err(), "a two-hour-old reset token must be rejected");
     }
 }

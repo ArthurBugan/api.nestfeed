@@ -4,8 +4,7 @@ use axum::{
     response::{IntoResponse, Redirect},
     Json,
 };
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tower_cookies::Cookies;
 
 use crate::{
@@ -18,6 +17,7 @@ use crate::{
             user::{create_user, get_email_from_token, get_user_id_from_email, User},
         },
     },
+    authentication::apple::{mobile_audiences, verify_apple_id_token, web_audiences},
     errors::AppError,
     InnerState,
 };
@@ -50,13 +50,6 @@ pub struct AppleMobileAuthRequest {
     pub user: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct AppleClaims {
-    sub: String,
-    email: Option<String>,
-    aud: serde_json::Value,
-}
-
 fn is_mobile_browser(headers: &HeaderMap) -> bool {
     if let Some(user_agent) = headers.get("user-agent") {
         if let Ok(ua) = user_agent.to_str() {
@@ -78,6 +71,7 @@ pub async fn apple_callback(
     State(inner): State<InnerState>,
     Form(query): Form<AuthRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    crate::api::v1::oauth::verify_state(&cookies, query.state.as_deref())?;
     tracing::info!("Processing Apple OAuth callback");
 
     let InnerState {
@@ -105,23 +99,7 @@ pub async fn apple_callback(
         AppError::Authentication(anyhow::anyhow!("No id_token received from Apple"))
     })?;
 
-    // Decode JWT without verification for now (proper verification requires Apple's public keys)
-    // In production, you should verify the signature.
-    let mut validation = Validation::new(Algorithm::RS256);
-    validation.insecure_disable_signature_validation();
-    validation.set_audience(&[std::env::var("APPLE_OAUTH_CLIENT_ID").unwrap_or_default()]);
-
-    let token_data = decode::<AppleClaims>(
-        &id_token, 
-        &DecodingKey::from_rsa_der(&[]), 
-        &validation
-    )
-        .map_err(|e| {
-        tracing::error!("Failed to decode Apple id_token: {:?}", e);
-        AppError::Authentication(anyhow::anyhow!("Failed to decode Apple id_token"))
-    })?;
-
-    let apple_claims = token_data.claims;
+    let apple_claims = verify_apple_id_token(&http_client, &id_token, &web_audiences()).await?;
     let apple_email = apple_claims.email.ok_or_else(|| {
         tracing::error!("No email in Apple id_token");
         AppError::Authentication(anyhow::anyhow!("No email in Apple id_token"))
@@ -224,21 +202,18 @@ pub async fn apple_callback(
     Ok(Redirect::to(&redirect_url))
 }
 
-#[tracing::instrument(name = "Apple login initiation")]
+#[tracing::instrument(name = "Apple login initiation", skip_all)]
 pub async fn apple_login(
+    cookies: Cookies,
     State(inner): State<InnerState>,
     Query(params): Query<AuthQueryParams>,
 ) -> Result<impl IntoResponse, AppError> {
-    tracing::info!("Initiating Apple OAuth login");
-
-    let auth_url = crate::api::v1::oauth::generate_auth_url(
+    Ok(crate::api::v1::oauth::start_login(
         &inner.oauth_clients.apple,
         &OAuthProvider::Apple,
         params.origin,
-    );
-
-    tracing::debug!("Generated Apple auth URL: {}", auth_url);
-    Ok(Redirect::to(&auth_url))
+        &cookies,
+    ))
 }
 
 #[tracing::instrument(name = "Apple Mobile OAuth callback", skip(cookies, inner, payload))]
@@ -252,38 +227,15 @@ pub async fn apple_mobile_auth(
     let InnerState {
         db,
         redis_cache,
+        http_client,
         ..
     } = inner;
 
-    // Decode JWT without verification for now (proper verification requires Apple's public keys)
-    // In production, you should verify the signature.
-    let mut validation = Validation::new(Algorithm::RS256);
-    validation.insecure_disable_signature_validation();
-    // Temporarily disable audience validation to see what's being sent
-    validation.validate_aud = false;
-
-    // Log the header to see useful info
-    if let Ok(header) = jsonwebtoken::decode_header(&payload.identity_token) {
-        tracing::info!("JWT Header: {:?}", header);
-    }
-
-    let token_data = decode::<AppleClaims>(
-        &payload.identity_token,
-        &DecodingKey::from_rsa_der(&[]), // Use RSA der even if empty since it matches RS256 algorithm
-        &validation
-    )
-        .map_err(|e| {
-            // If from_rsa_der([]) fails, try the header-only approach or check the JWT format
-            tracing::error!("Failed to decode Apple identity_token: {:?}", e);
-            AppError::Authentication(anyhow::anyhow!("Failed to decode Apple identity_token: {}", e))
-        })?;
-
-    let apple_claims = token_data.claims;
-    tracing::info!("Decoded Apple Claims for debugging: {:?}", apple_claims);
-
-    let apple_email = apple_claims.email.or(payload.email).ok_or_else(|| {
-        tracing::error!("No email in Apple identity_token or payload");
-        AppError::Authentication(anyhow::anyhow!("No email in Apple identity_token or payload"))
+    // Only the verified token is trusted; the email in the request body is not.
+    let apple_claims =
+        verify_apple_id_token(&http_client, &payload.identity_token, &mobile_audiences()).await?;
+    let apple_email = apple_claims.email.ok_or_else(|| {
+        AppError::Authentication(anyhow::anyhow!("No email in Apple identity token"))
     })?;
 
     tracing::info!("Fetched Apple user email: {}", apple_email);

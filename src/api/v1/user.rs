@@ -189,7 +189,12 @@ pub async fn get_password_confirmation_token_from_user(
     pool: &PgPool,
     confirmation_token: String,
 ) -> Result<String, AppError> { // Changed return type
-    let id = sqlx::query_as::<_, User>(r#" SELECT * FROM users WHERE recovery_token = $1"#)
+    // Reset links are valid for one hour after they were sent.
+    let id = sqlx::query_as::<_, User>(
+        r#"SELECT * FROM users
+           WHERE recovery_token = $1
+             AND recovery_sent_at > CURRENT_TIMESTAMP - INTERVAL '1 hour'"#,
+    )
         .bind(confirmation_token)
         .fetch_one(pool)
         .await

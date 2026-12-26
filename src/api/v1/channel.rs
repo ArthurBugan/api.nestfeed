@@ -10,6 +10,7 @@ use tower_cookies::Cookies;
 use uuid::Uuid;
 
 use crate::InnerState;
+use crate::api::common::middleware::AuthUser;
 
 use crate::api::v1::user::{get_email_from_token, get_user_id_from_token};
 
@@ -512,112 +513,38 @@ pub async fn update_channels_in_group(
     Ok(Json("OK".to_owned()))
 }
 
-#[tracing::instrument(name = "Save YouTube channels", skip(cookies, inner, channels), fields(channel_count = channels.len()))]
+#[tracing::instrument(name = "Save YouTube channels", skip_all, fields(channel_count = channels.len()))]
 pub async fn save_youtube_channels(
-    cookies: Cookies,
+    AuthUser { user_id, .. }: AuthUser,
     State(inner): State<InnerState>,
     Json(channels): Json<Vec<YoutubeChannel>>,
 ) -> Result<Json<Value>, AppError> {
-    let start_time = std::time::Instant::now();
-    tracing::info!(
-        "Starting save_youtube_channels request with {} channels",
-        channels.len()
-    );
+    replace_youtube_channels(&inner, &user_id, &channels).await
+}
 
-    let InnerState { db, redis_cache, .. } = inner;
-
-    let auth_token = cookies
-        .get("auth-token")
-        .map(|c| c.value().to_string())
-        .unwrap_or_default();
-
-    if auth_token.is_empty() {
-        tracing::warn!("save_youtube_channels: Missing authentication token");
-        return Err(AppError::Authentication(anyhow::anyhow!("Missing token")));
+/// Replaces the user's saved YouTube subscriptions with `channels`, in one
+/// transaction: a failed insert leaves the previous list in place.
+pub async fn replace_youtube_channels(
+    inner: &InnerState,
+    user_id: &str,
+    channels: &[YoutubeChannel],
+) -> Result<Json<Value>, AppError> {
+    let existing = count_all_channels(user_id.to_string(), &inner.db).await?;
+    if existing as usize == channels.len() {
+        return Ok(Json(json!({ "data": "Same size" })));
     }
 
-    let user_id = match get_user_id_from_token(auth_token).await {
-        Ok(user_id) => {
-            tracing::debug!("save_youtube_channels: Successfully extracted user_id from token");
-            user_id
-        }
-        Err(e) => {
-            tracing::error!(
-                "save_youtube_channels: Failed to extract user_id from token: {:?}",
-                e
-            );
-            return Err(e);
-        }
-    };
+    let mut tx = inner.db.begin().await?;
+    sqlx::query("DELETE FROM youtube_channels WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    bulk_insert_channels(&mut tx, user_id, channels).await?;
+    tx.commit().await?;
 
-    tracing::info!(
-        "save_youtube_channels: Processing YouTube channels for user_id: {}",
-        user_id
-    );
-
-    let number_of_channels = match count_all_channels(user_id.clone(), &db).await {
-        Ok(count) => {
-            tracing::debug!("save_youtube_channels: Current channel count: {}", count);
-            count
-        }
-        Err(e) => {
-            tracing::error!(
-                "save_youtube_channels: Failed to count existing channels: {:?}",
-                e
-            );
-            return Err(e);
-        }
-    };
-
-    if number_of_channels as usize == channels.len() {
-        tracing::info!("save_youtube_channels: Channel count unchanged, skipping update");
-        let duration = start_time.elapsed();
-        tracing::info!(
-            "save_youtube_channels: Completed (no changes) in {:?}",
-            duration
-        );
-        return Ok(Json(json!({ "data": "Same size"})));
-    }
-
-    if number_of_channels > 0 {
-        tracing::info!(
-            "save_youtube_channels: Deleting {} existing channels",
-            number_of_channels
-        );
-        if let Err(e) = sqlx::query!("DELETE FROM youtube_channels WHERE user_id = $1", &user_id)
-            .execute(&db)
-            .await
-        {
-            tracing::error!(
-                "save_youtube_channels: Failed to delete existing channels: {:?}",
-                e
-            );
-            return Err(AppError::from(e));
-        }
-        tracing::debug!("save_youtube_channels: Successfully deleted existing channels");
-    }
-
-tracing::info!(
-        "save_youtube_channels: Bulk inserting {} new channels",
-        channels.len()
-    );
-    if let Err(e) = bulk_insert_channels(&db, user_id.clone(), &channels).await {
-        tracing::error!(
-            "save_youtube_channels: Failed to bulk insert channels: {:?}", e
-        );
-        return Err(e);
-    }
-
-    let channels_pattern = format!("user:{}:channels:*", user_id);
-    if let Err(e) = redis_cache.del_pattern(&channels_pattern).await {
+    if let Err(e) = inner.redis_cache.del_pattern(&format!("user:{}:channels:*", user_id)).await {
         tracing::warn!("save_youtube_channels: redis DEL channels error: {:?}", e);
     }
-
-    let duration = start_time.elapsed();
-    tracing::info!(
-        "save_youtube_channels: Completed successfully in {:?}",
-        duration
-    );
     Ok(Json(json!({ "success": "true" })))
 }
 
@@ -650,118 +577,42 @@ pub async fn count_all_channels(user_id: String, db: &PgPool) -> Result<i64, App
     Ok(count)
 }
 
-#[tracing::instrument(name = "Bulk insert YouTube channels", skip(pool, channels), fields(user_id = %user_id, channel_count = channels.len()))]
+/// Inserts all `channels` with one parameterized statement (values are bound,
+/// never spliced into SQL or CSV).
 async fn bulk_insert_channels(
-    pool: &sqlx::PgPool,
-    user_id: String,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: &str,
     channels: &[YoutubeChannel],
 ) -> Result<(), AppError> {
-    let start_time = std::time::Instant::now();
-    tracing::info!(
-        "Starting bulk_insert_channels for {} channels",
-        channels.len()
-    );
-
-    // Start a transaction
-    let mut transaction = match pool.begin().await {
-        Ok(tx) => {
-            tracing::debug!("bulk_insert_channels: Started database transaction");
-            tx
-        }
-        Err(e) => {
-            tracing::error!("bulk_insert_channels: Failed to start transaction: {:?}", e);
-            return Err(AppError::from(e));
-        }
-    };
-
-    // Construct the COPY FROM STDIN query
-    let copy_query = "COPY youtube_channels (id, name, thumbnail, new_content, channel_id, user_id, url) FROM STDIN (FORMAT CSV)";
-
-    // Execute the COPY command
-    let mut copy_in = match transaction.copy_in_raw(copy_query).await {
-        Ok(copy_in) => {
-            tracing::debug!("bulk_insert_channels: Started COPY operation");
-            copy_in
-        }
-        Err(e) => {
-            tracing::error!(
-                "bulk_insert_channels: Failed to start COPY operation: {:?}",
-                e
-            );
-            return Err(AppError::from(e));
-        }
-    };
-
-    // Iterate over the channels and write them to the COPY stream
-    for (index, channel) in channels.iter().enumerate() {
-        tracing::debug!(
-            "bulk_insert_channels: Processing channel {} of {}: {}",
-            index + 1,
-            channels.len(),
-            channel.name
+    let mut ids = Vec::with_capacity(channels.len());
+    for channel in channels {
+        ids.push(
+            channel
+                .id
+                .clone()
+                .ok_or_else(|| AppError::Validation(format!("Channel {} has no ID", channel.name)))?,
         );
-
-        let concat_id = user_id.clone() + "/" + &*channel.channel_id.clone();
-
-        // Replace commas with periods in each field
-        let id = channel
-            .id
-            .as_ref()
-            .ok_or_else(|| {
-                tracing::error!("bulk_insert_channels: Channel {} has no ID", channel.name);
-                AppError::Validation(format!("Channel {} has no ID", channel.name))
-            })?
-            .replace(",", ".");
-        let name = channel.name.replace(",", ".");
-        let thumbnail = channel.thumbnail.replace(",", ".");
-        let new_content = channel.new_content;
-        let channel_id_clean = concat_id.replace(",", ".");
-        let user_id_clean = user_id.replace(",", ".");
-        let clean_url = channel.url.replace(",", ".");
-
-        // Construct the data string
-        let data = format!(
-            "{},{},{},{},{},{},{}\n",
-            id, name, thumbnail, new_content, channel_id_clean, user_id_clean, clean_url
-        );
-
-        if let Err(e) = copy_in.send(data.as_bytes()).await {
-            tracing::error!(
-                "bulk_insert_channels: Failed to send data for channel {}: {:?}",
-                channel.name,
-                e
-            );
-            return Err(AppError::Database(anyhow::anyhow!(
-                "Failed to send data to COPY stream: {}",
-                e
-            )));
-        }
     }
+    let names: Vec<&str> = channels.iter().map(|c| c.name.as_str()).collect();
+    let thumbnails: Vec<&str> = channels.iter().map(|c| c.thumbnail.as_str()).collect();
+    let new_content: Vec<bool> = channels.iter().map(|c| c.new_content).collect();
+    let channel_ids: Vec<String> = channels.iter().map(|c| format!("{}/{}", user_id, c.channel_id)).collect();
+    let urls: Vec<&str> = channels.iter().map(|c| c.url.as_str()).collect();
 
-    // Complete the COPY operation
-    if let Err(e) = copy_in.finish().await {
-        tracing::error!(
-            "bulk_insert_channels: Failed to finish COPY operation: {:?}",
-            e
-        );
-        return Err(AppError::from(e));
-    }
-    tracing::debug!("bulk_insert_channels: Completed COPY operation");
-
-    // Commit the transaction
-    if let Err(e) = transaction.commit().await {
-        tracing::error!(
-            "bulk_insert_channels: Failed to commit transaction: {:?}",
-            e
-        );
-        return Err(AppError::from(e));
-    }
-
-    let duration = start_time.elapsed();
-    tracing::info!(
-        "bulk_insert_channels: Successfully inserted {} channels in {:?}",
-        channels.len(),
-        duration
-    );
+    sqlx::query(
+        "INSERT INTO youtube_channels (id, name, thumbnail, new_content, channel_id, user_id, url)
+         SELECT id, name, thumbnail, new_content, channel_id, $6, url
+         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::bool[], $5::text[], $7::text[])
+              AS t(id, name, thumbnail, new_content, channel_id, url)",
+    )
+    .bind(&ids)
+    .bind(&names)
+    .bind(&thumbnails)
+    .bind(&new_content)
+    .bind(&channel_ids)
+    .bind(user_id)
+    .bind(&urls)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }

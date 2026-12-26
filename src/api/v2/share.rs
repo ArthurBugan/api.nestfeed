@@ -156,7 +156,7 @@ pub async fn generate_share_link(
     })))
 }
 
-#[tracing::instrument(name = "Get share link details", skip(inner))]
+#[tracing::instrument(name = "Get share link details", skip(inner, cookies))]
 pub async fn get_share_link(
     cookies: Cookies,
     State(inner): State<InnerState>,
@@ -377,7 +377,7 @@ fn copy_group_recursive(
 })
 }
 
-#[tracing::instrument(name = "Consume share link", skip(inner))]
+#[tracing::instrument(name = "Consume share link", skip(inner, cookies))]
 pub async fn consume_share_link(
     cookies: Cookies,
     State(inner): State<InnerState>,

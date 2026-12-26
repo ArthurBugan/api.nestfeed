@@ -45,13 +45,14 @@ fn is_mobile_browser(headers: &HeaderMap) -> bool {
     false
 }
 
-#[tracing::instrument(name = "Google OAuth callback", skip(inner, query), fields(code_length = query.code.len()))]
+#[tracing::instrument(name = "Google OAuth callback", skip(inner, query, cookies), fields(code_length = query.code.len()))]
 pub async fn google_callback(
     cookies: Cookies,
     headers: HeaderMap,
     State(inner): State<InnerState>,
     Query(query): Query<AuthRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    crate::api::v1::oauth::verify_state(&cookies, query.state.as_deref())?;
     tracing::info!("Processing Google OAuth callback");
 
     let InnerState {
@@ -216,8 +217,6 @@ pub async fn google_callback(
         }
         url
     };
-
-    tracing::info!("Redirecting user to: {}", redirect_url);
 
     Ok(Redirect::to(redirect_url.as_str()))
 }
@@ -425,21 +424,18 @@ pub async fn disconnect_google(
     )))
 }
 
-#[tracing::instrument(name = "Google login initiation")]
+#[tracing::instrument(name = "Google login initiation", skip_all)]
 pub async fn google_login(
+    cookies: Cookies,
     State(inner): State<InnerState>,
     Query(params): Query<AuthQueryParams>,
 ) -> Result<impl IntoResponse, AppError> {
-    tracing::info!("Initiating Google OAuth login");
-
-    let auth_url = generate_auth_url(
+    Ok(crate::api::v1::oauth::start_login(
         &inner.oauth_clients.google,
         &OAuthProvider::Google,
         params.origin,
-    );
-
-    tracing::debug!("Generated Google auth URL: {}", auth_url);
-    Ok(Redirect::to(&auth_url))
+        &cookies,
+    ))
 }
 
 #[tracing::instrument(name = "Get user email from token", skip(cookies))]

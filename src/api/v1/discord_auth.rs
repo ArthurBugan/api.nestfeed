@@ -57,6 +57,7 @@ pub async fn discord_callback(
     State(inner): State<InnerState>,
     Query(query): Query<AuthRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    crate::api::v1::oauth::verify_state(&cookies, query.state.as_deref())?;
     tracing::info!("Processing Discord OAuth callback");
 
     let InnerState {
@@ -98,7 +99,6 @@ pub async fn discord_callback(
         tracing::info!("No auth-token found, using Discord profile email: {}", original_email);
         original_email.clone()
     } else {
-        tracing::info!("Auth-token found, using token to get email: {}", auth_token);
         get_email_from_token(auth_token).await?
     };
 
@@ -203,21 +203,18 @@ pub async fn discord_callback(
     Ok(Redirect::to(&redirect_url))
 }
 
-#[tracing::instrument(name = "Discord login initiation")]
+#[tracing::instrument(name = "Discord login initiation", skip_all)]
 pub async fn discord_login(
+    cookies: Cookies,
     State(inner): State<InnerState>,
     Query(params): Query<AuthQueryParams>,
 ) -> Result<impl IntoResponse, AppError> {
-    tracing::info!("Initiating Discord OAuth login");
-
-    let auth_url = crate::api::v1::oauth::generate_auth_url(
+    Ok(crate::api::v1::oauth::start_login(
         &inner.oauth_clients.discord,
         &OAuthProvider::Discord,
         params.origin,
-    );
-
-    tracing::debug!("Generated Discord auth URL: {}", auth_url);
-    Ok(Redirect::to(&auth_url))
+        &cookies,
+    ))
 }
 
 #[tracing::instrument(name = "Check Discord session", skip(inner, cookies))]

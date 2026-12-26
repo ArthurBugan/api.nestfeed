@@ -10,7 +10,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
-use crate::api::v1::channel::{save_youtube_channels, YoutubeChannel};
+use crate::api::v1::channel::{replace_youtube_channels, YoutubeChannel};
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,6 +103,7 @@ pub async fn sync_channels_from_youtube(
     }
 
     tracing::debug!("Getting email from auth token");
+    let user_id = crate::api::v1::user::get_user_id_from_token(auth_token.clone()).await?;
     let email = get_email_from_token(auth_token).await?;
     tracing::info!("Syncing YouTube channels for user: {}", email);
 
@@ -226,7 +227,7 @@ pub async fn sync_channels_from_youtube(
     tracing::info!("Converted {} channels to simplified format", simplified_channels.len());
 
     tracing::debug!("Saving YouTube channels to database");
-    let _ = save_youtube_channels(cookies, State(inner.clone()), Json(simplified_channels)).await?;
+    replace_youtube_channels(&inner, &user_id, &simplified_channels).await?;
     tracing::info!("YouTube channel synchronization completed successfully");
 
     Ok(Json(json!({ "success": "true" })))

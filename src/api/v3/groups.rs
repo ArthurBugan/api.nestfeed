@@ -927,7 +927,9 @@ pub async fn copy_groupshelf_group(
             user_id: Set(user_id.to_string()),
             description: Set(source_group.description.clone()),
             category: Set(source_group.category.clone()),
-            parent_id: Set(source_group.parent_id.clone()),
+            // The copy is a new top-level group of the caller's; keeping the
+            // source's parent would attach it to someone else's group.
+            parent_id: Set(None),
             nesting_level: Set(source_group.nesting_level),
             display_order: Set(source_group.display_order),
             enable_groupshelf: Set(Some(false)),

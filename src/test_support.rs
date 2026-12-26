@@ -182,16 +182,21 @@ impl TestDb {
     }
 }
 
-/// Cookies carrying a valid `auth-token` for `user_id`/`email`, signed with
-/// the test `PAS_TKN`.
-pub fn auth_cookies(email: &str, user_id: &str) -> tower_cookies::Cookies {
+/// A valid JWT for `user_id`/`email`, signed with the test `PAS_TKN`.
+pub fn auth_token(email: &str, user_id: &str) -> String {
     static KEY: std::sync::Once = std::sync::Once::new();
     KEY.call_once(|| {
         if std::env::var("PAS_TKN").is_err() {
             std::env::set_var("PAS_TKN", "test-signing-key");
         }
     });
-    let token = crate::api::v1::login::generate_token(email, user_id).expect("token");
+    crate::api::v1::login::generate_token(email, user_id).expect("token")
+}
+
+/// Cookies carrying a valid `auth-token` for `user_id`/`email`, signed with
+/// the test `PAS_TKN`.
+pub fn auth_cookies(email: &str, user_id: &str) -> tower_cookies::Cookies {
+    let token = auth_token(email, user_id);
     let cookies = tower_cookies::Cookies::default();
     cookies.add(tower_cookies::Cookie::new("auth-token", token));
     cookies

@@ -3,7 +3,7 @@
 //! This module provides custom tracing functions for detailed HTTP request/response logging
 //! with a single span that gets enriched throughout the request lifecycle.
 
-use axum::http::{Request, Response};
+use axum::http::{HeaderMap, Request, Response};
 use std::collections::HashMap;
 use std::time::Duration;
 use tower_http::classify::ServerErrorsFailureClass;
@@ -91,11 +91,8 @@ pub fn make_custom_span<B>(request: &Request<B>) -> Span {
         content_type = ?request.headers().get("content-type"),
         content_length = ?request.headers().get("content-length"),
         request_headers = tracing::field::Empty,
-        request_body = tracing::field::Empty,
-        route_params = tracing::field::Empty,
         response_status = tracing::field::Empty,
         response_headers = tracing::field::Empty,
-        response_body = tracing::field::Empty,
         latency_ms = tracing::field::Empty,
         error = tracing::field::Empty,
         error_type = tracing::field::Empty,
@@ -104,25 +101,28 @@ pub fn make_custom_span<B>(request: &Request<B>) -> Span {
     span
 }
 
-/// Enriches the span with incoming HTTP request details
-pub fn on_custom_request<B>(request: &Request<B>, span: &Span) {
-    let headers: HashMap<String, String> = request
-        .headers()
+/// Headers as loggable strings, with credentials (cookies, set-cookie,
+/// authorization, tokens, api keys) replaced by `[REDACTED]`.
+fn redacted_headers(headers: &HeaderMap) -> HashMap<String, String> {
+    headers
         .iter()
         .filter_map(|(name, value)| {
-            if name.as_str().to_lowercase().contains("authorization")
-                || name.as_str().to_lowercase().contains("cookie")
-                || name.as_str().to_lowercase().contains("token")
-            {
+            let lower = name.as_str();
+            let secret = ["authorization", "cookie", "token", "api-key", "secret"]
+                .iter()
+                .any(|s| lower.contains(s));
+            if secret {
                 Some((name.to_string(), "[REDACTED]".to_string()))
             } else {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|v| (name.to_string(), v.to_string()))
+                value.to_str().ok().map(|v| (name.to_string(), v.to_string()))
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Enriches the span with incoming HTTP request details
+pub fn on_custom_request<B>(request: &Request<B>, span: &Span) {
+    let headers = redacted_headers(request.headers());
 
     span.record("request_headers", tracing::field::debug(&headers));
 
@@ -141,16 +141,7 @@ pub fn on_custom_response<B>(response: &Response<B>, latency: Duration, span: &S
     let status = response.status();
     let latency_ms = latency.as_millis() as u64;
 
-    let headers: HashMap<String, String> = response
-        .headers()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|v| (name.to_string(), v.to_string()))
-        })
-        .collect();
+    let headers = redacted_headers(response.headers());
 
     span.record("response_status", status.as_u16());
     span.record("response_headers", tracing::field::debug(&headers));
@@ -214,26 +205,22 @@ pub fn on_custom_failure(error: ServerErrorsFailureClass, latency: Duration, spa
     );
 }
 
-/// Enriches the current span with request body (call from body logger middleware)
-pub fn enrich_with_request_body(body: &str) {
-    let span = tracing::Span::current();
-    if !span.is_none() {
-        span.record("request_body", body);
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::redacted_headers;
+    use axum::http::{HeaderMap, HeaderValue};
 
-/// Enriches the current span with response body (call from body logger middleware)
-pub fn enrich_with_response_body(body: &str) {
-    let span = tracing::Span::current();
-    if !span.is_none() {
-        span.record("response_body", body);
-    }
-}
-
-/// Enriches the current span with route parameters
-pub fn enrich_with_route_params(params: &HashMap<String, String>) {
-    let span = tracing::Span::current();
-    if !span.is_none() {
-        span.record("route_params", tracing::field::debug(params));
+    #[test]
+    fn credentials_are_redacted() {
+        let mut h = HeaderMap::new();
+        h.insert("set-cookie", HeaderValue::from_static("auth-token=secret.jwt"));
+        h.insert("authorization", HeaderValue::from_static("Bearer secret"));
+        h.insert("api-key", HeaderValue::from_static("xkeysib-123"));
+        h.insert("content-type", HeaderValue::from_static("application/json"));
+        let out = redacted_headers(&h);
+        for name in ["set-cookie", "authorization", "api-key"] {
+            assert_eq!(out[name], "[REDACTED]");
+        }
+        assert_eq!(out["content-type"], "application/json");
     }
 }

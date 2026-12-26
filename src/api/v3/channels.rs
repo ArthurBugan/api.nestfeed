@@ -65,6 +65,18 @@ pub async fn patch_channels_batch(
         _ => return Err(AppError::Permission(anyhow::anyhow!("Insufficient permissions"))),
     }
 
+    // Channels may be moved into other groups: the caller needs write access
+    // to every destination, not just the group in the path.
+    let destinations: HashSet<&String> = payload
+        .channels
+        .iter()
+        .map(|c| &c.group_id)
+        .filter(|g| **g != group_id)
+        .collect();
+    for destination in destinations {
+        check_group_channel_permission(&sea_db, destination, &user_id).await?;
+    }
+
     enforce_channel_addition_limit(&db.clone(), &user_id, &group_id, payload.channels.len() as i64).await?;
 
     // Start transaction for atomic operations

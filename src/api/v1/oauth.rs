@@ -39,7 +39,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::FromRow;
-use time::OffsetDateTime;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use base64::{Engine as _, engine::general_purpose};
 
@@ -265,7 +264,7 @@ pub fn build_apple_oauth_client(
     )
 }
 
-#[tracing::instrument(name = "Generate OAuth authorization URL")]
+#[tracing::instrument(name = "Generate OAuth authorization URL", skip(client))]
 pub fn generate_auth_url(
     client: &BasicClient,
     provider: &OAuthProvider,
@@ -306,6 +305,46 @@ pub fn generate_auth_url(
 
     let (auth_url, _csrf_token) = auth_request.url();
     auth_url.to_string()
+}
+
+const STATE_COOKIE: &str = "oauth_state";
+
+/// Starts an OAuth login: redirects to the provider and keeps the CSRF `state`
+/// in a short-lived cookie so the callback can prove the same browser started
+/// it. SameSite=None because Apple returns with a cross-site form POST.
+pub fn start_login(
+    client: &BasicClient,
+    provider: &OAuthProvider,
+    origin: Option<String>,
+    cookies: &tower_cookies::Cookies,
+) -> axum::response::Redirect {
+    let auth_url = generate_auth_url(client, provider, origin);
+    let state = url::Url::parse(&auth_url)
+        .ok()
+        .and_then(|u| u.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned()))
+        .unwrap_or_default();
+    cookies.add(
+        tower_cookies::Cookie::build((STATE_COOKIE, state))
+            .path("/")
+            .http_only(true)
+            .secure(true)
+            .same_site(tower_cookies::cookie::SameSite::None)
+            .max_age(time::Duration::minutes(10))
+            .build(),
+    );
+    axum::response::Redirect::to(&auth_url)
+}
+
+/// Rejects a callback whose `state` doesn't match the cookie set by
+/// [`start_login`] (login CSRF / account-linking attacks). The cookie is
+/// single-use.
+pub fn verify_state(cookies: &tower_cookies::Cookies, state: Option<&str>) -> Result<(), AppError> {
+    let expected = cookies.get(STATE_COOKIE).map(|c| c.value().to_string());
+    cookies.remove(tower_cookies::Cookie::build(STATE_COOKIE).path("/").build());
+    match (expected, state) {
+        (Some(expected), Some(state)) if !expected.is_empty() && expected == state => Ok(()),
+        _ => Err(AppError::Authentication(anyhow::anyhow!("Invalid OAuth state"))),
+    }
 }
 
 #[tracing::instrument(name = "Fetch user profile", skip(access_token), fields(provider = %provider.as_str()))]
@@ -526,5 +565,44 @@ mod tests {
         let a = query(&generate_auth_url(&client, &OAuthProvider::Discord, None))["state"].clone();
         let b = query(&generate_auth_url(&client, &OAuthProvider::Discord, None))["state"].clone();
         assert_ne!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use tower_cookies::{Cookie, Cookies};
+
+    #[test]
+    fn start_login_sets_state_cookie_matching_the_url() {
+        let cookies = Cookies::default();
+        let client = build_discord_oauth_client("did".into(), "s".into());
+        let redirect = start_login(&client, &OAuthProvider::Discord, None, &cookies);
+        let location = axum::response::IntoResponse::into_response(redirect)
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let state = url::Url::parse(&location).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+        assert_eq!(cookies.get(STATE_COOKIE).unwrap().value(), state);
+        assert!(verify_state(&cookies, Some(&state)).is_ok());
+    }
+
+    #[test]
+    fn mismatched_missing_or_reused_state_is_rejected() {
+        let cookies = Cookies::default();
+        assert!(verify_state(&cookies, Some("x")).is_err(), "no cookie");
+
+        cookies.add(Cookie::new(STATE_COOKIE, "abc"));
+        assert!(verify_state(&cookies, Some("evil")).is_err(), "attacker state");
+
+        cookies.add(Cookie::new(STATE_COOKIE, "abc"));
+        assert!(verify_state(&cookies, None).is_err(), "missing state");
+
+        cookies.add(Cookie::new(STATE_COOKIE, "abc"));
+        assert!(verify_state(&cookies, Some("abc")).is_ok());
+        assert!(verify_state(&cookies, Some("abc")).is_err(), "single use");
     }
 }

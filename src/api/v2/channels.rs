@@ -356,12 +356,7 @@ pub async fn patch_channel(
     Path(channel_id): Path<String>,
     Json(payload): Json<PatchChannelRequest>,
 ) -> Result<Json<ApiResponse<ChannelWithGroup>>, AppError> {
-    let InnerState { db, .. } = inner;
-    tracing::info!(
-        "patch_channel: Patching channel {} with payload: {:?}",
-        channel_id,
-        payload
-    );
+    let InnerState { db, sea_db, .. } = inner;
 
     let auth_token = cookies
         .get("auth-token")
@@ -384,6 +379,8 @@ pub async fn patch_channel(
         }
     };
 
+    // The destination group must be one the caller can write to.
+    crate::api::v3::channels::check_group_channel_permission(&sea_db, &payload.group_id, &user_id).await?;
     enforce_channel_addition_limit(&db.clone(), &user_id, &payload.group_id.clone(), 1).await?;
 
     // First, check if the channel exists at all

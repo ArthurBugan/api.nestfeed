@@ -89,7 +89,6 @@ pub async fn send_confirmation_email(
         &String::from("https://nestfeed.app"),
         subscription_token
     );
-    tracing::debug!("Generated confirmation link: {}", confirmation_link);
 
     let template_id = 2;
     tracing::debug!("Using email template ID: {}", template_id);

@@ -2,7 +2,6 @@ pub mod entities;
 pub mod animes;
 pub mod channels;
 pub mod groups;
-pub mod sales;
 pub mod services;
 pub mod share_links;
 pub mod users;
