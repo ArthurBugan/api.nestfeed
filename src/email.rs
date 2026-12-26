@@ -2,6 +2,15 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use std::collections::HashMap;
+use std::time::Duration;
+
+/// Connect timeout for email API requests.
+const EMAIL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-request timeout for email API requests. Emails are sent inside user
+/// requests (password reset, subscription mails); the provider answers in
+/// well under a second, so a stalled provider fails the request instead of
+/// holding it open.
+const EMAIL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct EmailClient {
@@ -37,8 +46,26 @@ impl std::fmt::Debug for EmailClient {
 
 impl EmailClient {
     pub fn new(base_url: String, authorization_token: String) -> Self {
+        Self::with_timeouts(
+            base_url,
+            authorization_token,
+            EMAIL_CONNECT_TIMEOUT,
+            EMAIL_TIMEOUT,
+        )
+    }
+
+    fn with_timeouts(
+        base_url: String,
+        authorization_token: String,
+        connect: Duration,
+        total: Duration,
+    ) -> Self {
         Self {
-            http_client: Client::new(),
+            http_client: Client::builder()
+                .connect_timeout(connect)
+                .timeout(total)
+                .build()
+                .expect("build email HTTP client"),
             base_url,
             authorization_token,
         }
@@ -96,5 +123,38 @@ mod tests {
             super::EmailClient::new("https://api.brevo.com".into(), "xkeysib-secret".into());
         let shown = format!("{:?}", client);
         assert!(!shown.contains("xkeysib-secret"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn send_email_against_a_hanging_endpoint_times_out() {
+        use std::time::Duration;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let client = super::EmailClient::with_timeouts(
+            format!("http://{addr}"),
+            "key".into(),
+            Duration::from_millis(200),
+            Duration::from_millis(300),
+        );
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_email("a@example.com", Default::default(), 1),
+        )
+        .await
+        .expect("the client's own timeout must end the request");
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }
