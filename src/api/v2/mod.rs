@@ -38,7 +38,6 @@ pub fn create_v2_router(state: InnerState) -> Router<InnerState> {
         .route("/api/v2/channels/{channel_id}", get(channels::get_channel_by_id))
         .route("/api/v2/channels/{channel_id}", patch(channels::patch_channel))
         .route("/api/v2/channels/{channel_id}", delete(channels::delete_channel))
-        .route("/api/v2/channels/{channel_id}/batch", patch(channels::patch_channels_batch))
 
         .route("/api/v2/dashboard/total", get(dashboard::get_dashboard_total))
 
