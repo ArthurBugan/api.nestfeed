@@ -126,3 +126,74 @@ async fn consumes_a_share_link_on_the_v3_path() {
     assert_eq!(body["data"]["groupId"], group.as_str());
     assert_eq!(body["data"]["permission"], "viewer");
 }
+
+#[tokio::test]
+async fn filters_a_groups_videos_by_kind() {
+    let db = crate::test_db!();
+    let p = &db.pool;
+    let owner = fixtures::user(p, None).await;
+    let group = fixtures::group(p, &owner).await;
+    // (external id, is_short, duration): a checked Short, a checked video
+    // that is short, and unchecked rows that fall back to the duration.
+    let rows: [(&str, Option<bool>, Option<i32>); 5] = [
+        ("short-checked", Some(true), Some(40)),
+        ("video-checked-short", Some(false), Some(50)),
+        ("short-by-duration", None, Some(90)),
+        ("video-by-duration", None, Some(600)),
+        ("no-duration", None, None),
+    ];
+    for (i, (id, is_short, duration)) in rows.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO videos (id, channel_id, group_id, user_id, title, content_type,
+                                 external_id, is_short, duration_seconds, published_at)
+             VALUES ($1, 'UCx', $2, $3, $4, 'youtube', $4, $5, $6, now() - make_interval(hours => $7))",
+        )
+        .bind(fixtures::new_id())
+        .bind(&group)
+        .bind(&owner)
+        .bind(id)
+        .bind(is_short)
+        .bind(duration)
+        .bind(i as i32)
+        .execute(p)
+        .await
+        .unwrap();
+    }
+
+    let ids = |body: &Value| -> Vec<String> {
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["externalId"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let base = format!("/api/v3/groups/{group}/videos");
+
+    let (status, body) = call(&db, Method::GET, &format!("{base}?kind=shorts"), &owner).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ids(&body), ["short-checked", "short-by-duration"]);
+    assert_eq!(body["pagination"]["total"], 2);
+    assert!(body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["isShort"] == true));
+
+    let (_, body) = call(&db, Method::GET, &format!("{base}?kind=videos"), &owner).await;
+    assert_eq!(
+        ids(&body),
+        ["video-checked-short", "video-by-duration", "no-duration"]
+    );
+    assert_eq!(body["pagination"]["total"], 3);
+    assert!(body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["isShort"] == false));
+
+    for uri in [base.clone(), format!("{base}?kind=all")] {
+        let (_, body) = call(&db, Method::GET, &uri, &owner).await;
+        assert_eq!(body["pagination"]["total"], 5);
+    }
+}

@@ -10,7 +10,8 @@ use axum::{
 use chrono::{NaiveDateTime, Utc};
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, EntityTrait, FromQueryResult,
-    JoinType, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set,
+    JoinType, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Select,
+    Set,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -23,7 +24,7 @@ use crate::{
         v2::channels::ChannelWithGroup,
         v2::groups::Group,
         v3::entities::{channels, group_members, groups, videos},
-        v3::services::youtube_video_sync::VideoSyncService,
+        v3::services::youtube_video_sync::{VideoSyncService, SHORT_MAX_SECONDS},
     },
     errors::AppError,
     InnerState,
@@ -310,6 +311,9 @@ pub struct VideoResponse {
     pub external_id: Option<String>,
     pub duration_seconds: Option<i32>,
     pub views_count: Option<i32>,
+    /// Whether the video is a Short, from the sync check or, when that could
+    /// not tell, from its duration.
+    pub is_short: bool,
 }
 
 impl From<videos::Model> for VideoResponse {
@@ -327,6 +331,11 @@ impl From<videos::Model> for VideoResponse {
             external_id: video.external_id,
             duration_seconds: video.duration_seconds,
             views_count: video.views_count,
+            is_short: video.is_short.unwrap_or_else(|| {
+                video
+                    .duration_seconds
+                    .is_some_and(|d| d > 0 && d <= SHORT_MAX_SECONDS)
+            }),
         }
     }
 }
@@ -337,6 +346,24 @@ pub struct VideoQueryParams {
     pub page: Option<u32>,
     pub limit: Option<u32>,
     pub channel_id: Option<String>,
+    /// `videos` (no Shorts) or `shorts` (only Shorts); anything else is all.
+    pub kind: Option<String>,
+}
+
+/// The SQL for "is a Short", matching `VideoResponse::is_short`.
+fn short_condition() -> Expr {
+    Expr::cust(format!(
+        "COALESCE(is_short, COALESCE(duration_seconds BETWEEN 1 AND {SHORT_MAX_SECONDS}, false))"
+    ))
+}
+
+/// Narrows a group-videos query to the kind the feed asked for.
+fn filter_kind(query: Select<videos::Entity>, kind: Option<&str>) -> Select<videos::Entity> {
+    match kind {
+        Some("shorts") => query.filter(short_condition()),
+        Some("videos") => query.filter(sea_orm::sea_query::ExprTrait::not(short_condition())),
+        _ => query,
+    }
 }
 
 /// Get latest videos from channels in a group with pagination
@@ -368,6 +395,7 @@ pub async fn get_group_videos(
     if let Some(ref ch_id) = channel_id {
         count_query = count_query.filter(videos::Column::ChannelId.eq(ch_id));
     }
+    let count_query = filter_kind(count_query, params.kind.as_deref());
 
     let total_count = count_query.count(&sea_db).await?;
 
@@ -380,6 +408,7 @@ pub async fn get_group_videos(
     if let Some(ref ch_id) = channel_id {
         videos_query = videos_query.filter(videos::Column::ChannelId.eq(ch_id));
     }
+    let videos_query = filter_kind(videos_query, params.kind.as_deref());
 
     let videos = videos_query
         .order_by_desc(videos::Column::PublishedAt)

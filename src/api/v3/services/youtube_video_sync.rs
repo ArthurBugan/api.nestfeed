@@ -4,7 +4,8 @@
 //! Quota-efficient: uses playlistItems.list (1 unit) + videos.list (1 unit) per channel
 //! instead of search.list (100 units).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -108,6 +109,40 @@ struct PlaylistItemContentDetails {
 }
 
 const GOOGLE_API_BASE: &str = "https://www.googleapis.com";
+const YOUTUBE_WEB_BASE: &str = "https://www.youtube.com";
+
+/// Longest video YouTube accepts as a Short (3 minutes since October 2024).
+/// Only videos this short are checked against /shorts/; the group feed also
+/// uses it as the fallback when the check could not tell.
+pub const SHORT_MAX_SECONDS: i32 = 180;
+
+/// A client that does not follow redirects, for the /shorts/ check: YouTube
+/// answers 200 for a Short and redirects anything else to /watch.
+fn shorts_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(4))
+            .build()
+            .expect("shorts http client")
+    })
+}
+
+/// Reads the answer to `HEAD /shorts/{id}`: 200 is a Short, a redirect to
+/// the watch page is a regular video, anything else (a consent page, a
+/// rate limit, an error) is unknown.
+fn classify_shorts_response(status: reqwest::StatusCode, location: Option<&str>) -> Option<bool> {
+    if status == reqwest::StatusCode::OK {
+        return Some(true);
+    }
+    if status.is_redirection() && location.is_some_and(|l| l.contains("/watch")) {
+        return Some(false);
+    }
+    None
+}
 
 /// Channels synced at once. Each channel is two YouTube calls in a row, so
 /// with 4 a 24-channel group waited out six round trips of upstream latency
@@ -125,6 +160,7 @@ pub struct VideoSyncService {
     db: DatabaseConnection,
     http_client: Client,
     api_base: String,
+    web_base: String,
     deadline: Duration,
 }
 
@@ -136,6 +172,7 @@ impl VideoSyncService {
             db,
             http_client,
             api_base: GOOGLE_API_BASE.to_string(),
+            web_base: YOUTUBE_WEB_BASE.to_string(),
             deadline: SYNC_DEADLINE,
         }
     }
@@ -144,6 +181,7 @@ impl VideoSyncService {
     #[cfg(test)]
     fn with_api_base(mut self, api_base: &str) -> Self {
         self.api_base = api_base.trim_end_matches('/').to_string();
+        self.web_base = self.api_base.clone();
         self
     }
 
@@ -282,6 +320,19 @@ impl VideoSyncService {
             .fetch_video_details(&video_ids_to_fetch, google_token)
             .await?;
 
+        let durations: Vec<(String, Option<i32>)> = videos_response
+            .items
+            .iter()
+            .map(|item| {
+                let duration = item
+                    .content_details
+                    .as_ref()
+                    .and_then(|cd| parse_duration(&cd.duration).ok());
+                (item.id.clone(), duration)
+            })
+            .collect();
+        let shorts = self.check_shorts(&durations).await;
+
         let mut rows = Vec::with_capacity(videos_response.items.len());
 
         for item in videos_response.items {
@@ -305,7 +356,13 @@ impl VideoSyncService {
                     .map(|t| t.url.clone());
 
                 let video_db_id = format!("{}_{}_{}", user_id, channel_id, item.id);
-                let video_url = format!("https://www.youtube.com/watch?v={}", item.id);
+                let is_short = shorts.get(&item.id).copied().flatten();
+                // Shorts open in the Shorts player, like on YouTube.
+                let video_url = if is_short == Some(true) {
+                    format!("https://www.youtube.com/shorts/{}", item.id)
+                } else {
+                    format!("https://www.youtube.com/watch?v={}", item.id)
+                };
 
                 rows.push(videos::ActiveModel {
                     id: Set(video_db_id),
@@ -329,6 +386,7 @@ impl VideoSyncService {
                     external_id: Set(Some(item.id.clone())),
                     duration_seconds: Set(duration_seconds),
                     views_count: Set(views_count),
+                    is_short: Set(is_short),
                     created_at: Set(Some(Utc::now().naive_utc())),
                     updated_at: Set(Some(Utc::now().naive_utc())),
                 });
@@ -372,6 +430,44 @@ impl VideoSyncService {
             .all(&self.db)
             .await?;
         Ok(ids.into_iter().flatten().collect())
+    }
+
+    /// Asks youtube.com which of the videos are Shorts, all at once. Videos
+    /// longer than a Short can be are regular videos without asking; those
+    /// with no duration are left unknown.
+    async fn check_shorts(
+        &self,
+        videos: &[(String, Option<i32>)],
+    ) -> HashMap<String, Option<bool>> {
+        let checks = videos.iter().map(|(id, duration)| async move {
+            let is_short = match duration {
+                None => None,
+                Some(d) if *d > SHORT_MAX_SECONDS => Some(false),
+                Some(_) => self.is_short(id).await,
+            };
+            (id.clone(), is_short)
+        });
+        futures::future::join_all(checks)
+            .await
+            .into_iter()
+            .collect()
+    }
+
+    async fn is_short(&self, video_id: &str) -> Option<bool> {
+        let url = format!("{}/shorts/{}", self.web_base, video_id);
+        let response = shorts_client()
+            .head(&url)
+            // Skips the EU cookie-consent redirect, which would hide the answer.
+            .header(reqwest::header::COOKIE, "SOCS=CAI")
+            .send()
+            .await
+            .map_err(|e| warn!("Shorts check failed for {}: {:?}", video_id, e))
+            .ok()?;
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok());
+        classify_shorts_response(response.status(), location)
     }
 
     /// Fetch video IDs from channel's uploads playlist (1 quota unit)
@@ -503,7 +599,33 @@ fn parse_duration(duration_str: &str) -> Result<i32, Box<dyn std::error::Error>>
 
 #[cfg(test)]
 mod tests {
-    use super::parse_duration;
+    use super::{classify_shorts_response, parse_duration};
+    use reqwest::StatusCode;
+
+    #[test]
+    fn reads_the_shorts_page_answer() {
+        assert_eq!(classify_shorts_response(StatusCode::OK, None), Some(true));
+        assert_eq!(
+            classify_shorts_response(
+                StatusCode::SEE_OTHER,
+                Some("https://www.youtube.com/watch?v=abc")
+            ),
+            Some(false)
+        );
+        // A consent page or a rate limit says nothing about the video.
+        assert_eq!(
+            classify_shorts_response(
+                StatusCode::FOUND,
+                Some("https://consent.youtube.com/m?continue=x")
+            ),
+            None
+        );
+        assert_eq!(
+            classify_shorts_response(StatusCode::TOO_MANY_REQUESTS, None),
+            None
+        );
+        assert_eq!(classify_shorts_response(StatusCode::NOT_FOUND, None), None);
+    }
 
     #[test]
     fn parses_iso8601_durations() {
@@ -554,6 +676,7 @@ mod tests {
     struct MockYoutube {
         base: String,
         max_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        shorts_asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     async fn mock_youtube(delay: std::time::Duration) -> MockYoutube {
@@ -611,19 +734,52 @@ mod tests {
                                     "title": id, "description": "d", "channelTitle": "c",
                                     "thumbnails": { "default": thumb, "medium": thumb, "high": thumb }
                                 },
-                                "contentDetails": { "duration": "PT1M" },
+                                // Odd videos are 30 s, even ones 10 min.
+                                "contentDetails": { "duration": if id.ends_with(['1', '3', '5', '7', '9']) { "PT30S" } else { "PT10M" } },
                                 "statistics": { "viewCount": "1" }
                             })).collect::<Vec<_>>()
                         }))
                     }
                 }),
             );
+        let shorts_asked = Arc::new(AtomicUsize::new(0));
+        let asked = shorts_asked.clone();
+        // Like youtube.com: of the 30 s videos, those ending in 1, 3 or 5 are
+        // Shorts; 7 redirects to the watch page; 9 gets a consent page.
+        let app = app.route(
+            "/shorts/{id}",
+            axum::routing::head(
+                move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        use axum::http::{header, StatusCode};
+                        use axum::response::IntoResponse;
+                        if id.ends_with(['1', '3', '5']) {
+                            StatusCode::OK.into_response()
+                        } else if id.ends_with('7') {
+                            (
+                                StatusCode::SEE_OTHER,
+                                [(header::LOCATION, format!("/watch?v={id}"))],
+                            )
+                                .into_response()
+                        } else {
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, "https://consent.youtube.com/m")],
+                            )
+                                .into_response()
+                        }
+                    }
+                },
+            ),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         MockYoutube {
             base,
             max_in_flight,
+            shorts_asked,
         }
     }
 
@@ -662,7 +818,10 @@ mod tests {
         let peak = mock.max_in_flight.load(Ordering::SeqCst);
         assert!(peak <= super::SYNC_CONCURRENCY, "peak {peak}");
         assert!(peak > 4, "peak {peak}");
-        assert!(elapsed < std::time::Duration::from_millis(1500), "{elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "{elapsed:?}"
+        );
 
         // A second sync finds every video already stored.
         let again = service
@@ -671,6 +830,44 @@ mod tests {
             .unwrap();
         assert_eq!(again, 0);
         assert_eq!(video_count(p, &user).await, 400);
+    }
+
+    #[tokio::test]
+    async fn marks_shorts_from_the_shorts_page_and_skips_long_videos() {
+        use crate::test_support::fixtures;
+        use std::sync::atomic::Ordering;
+        let db = crate::test_db!();
+        let p = &db.pool;
+        let user = fixtures::user(p, None).await;
+        let group = fixtures::group(p, &user).await;
+        let mock = mock_youtube(std::time::Duration::ZERO).await;
+        let service = super::VideoSyncService::new(db.sea.clone(), reqwest::Client::new())
+            .with_api_base(&mock.base);
+
+        service
+            .sync_group_videos(&user, &group, "token", vec!["UCa".into()])
+            .await
+            .unwrap();
+
+        // Only the five 30 s videos were looked up; 10 min ones can't be Shorts.
+        assert_eq!(mock.shorts_asked.load(Ordering::SeqCst), 5);
+        let rows: Vec<(Option<String>, Option<bool>, Option<String>)> = sqlx::query_as(
+            "SELECT external_id, is_short, url FROM videos WHERE user_id = $1 ORDER BY external_id",
+        )
+        .bind(&user)
+        .fetch_all(p)
+        .await
+        .unwrap();
+        let by_id: std::collections::HashMap<_, _> = rows
+            .into_iter()
+            .map(|(id, short, url)| (id.unwrap_or_default(), (short, url.unwrap_or_default())))
+            .collect();
+        assert_eq!(by_id["UUa-1"].0, Some(true));
+        assert!(by_id["UUa-1"].1.ends_with("/shorts/UUa-1"));
+        assert_eq!(by_id["UUa-7"].0, Some(false));
+        assert!(by_id["UUa-7"].1.ends_with("/watch?v=UUa-7"));
+        assert_eq!(by_id["UUa-9"].0, None, "consent page: unknown");
+        assert_eq!(by_id["UUa-2"].0, Some(false), "10 min: never a Short");
     }
 
     #[tokio::test]
@@ -700,7 +897,12 @@ mod tests {
         // When nothing answers in time the sync reports an error.
         let started = std::time::Instant::now();
         let result = service
-            .sync_group_videos(&user, &group, "token", vec!["UCSLOW1".into(), "UCSLOW2".into()])
+            .sync_group_videos(
+                &user,
+                &group,
+                "token",
+                vec!["UCSLOW1".into(), "UCSLOW2".into()],
+            )
             .await;
         assert!(result.is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
