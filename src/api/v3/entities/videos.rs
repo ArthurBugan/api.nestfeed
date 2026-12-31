@@ -29,6 +29,7 @@ pub struct Model {
     pub external_id: Option<String>,
     pub duration_seconds: Option<i32>,
     pub views_count: Option<i32>,
+    pub is_short: Option<bool>,
     pub created_at: Option<DateTime>,
     pub updated_at: Option<DateTime>,
 }
